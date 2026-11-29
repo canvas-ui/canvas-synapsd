@@ -34,12 +34,13 @@ export default class WriteCoordinator {
     #writeContext = new AsyncLocalStorage();
     #writeTail = Promise.resolve();
     #accepting = true;
-    #onSlowWrite; #slowWriteMs;
+    #onSlowWrite; #slowWriteMs; #onJournal;
     #history = []; // recent ops that held the lock: { trace, start, end }
     #active = null;
     #waiting = new Set();
     #watchdog = null;
-    constructor({ backend, bitmapIndex, getSynapses, restoreTrees, restoreDevices, publish, onSlowWrite = null, slowWriteMs = 1000 }) {
+    constructor({ backend, bitmapIndex, getSynapses, restoreTrees, restoreDevices, publish, onSlowWrite = null, slowWriteMs = 1000, onJournal = null }) {
+        this.#onJournal = typeof onJournal === 'function' ? onJournal : null;
         this.#onSlowWrite = typeof onSlowWrite === 'function' ? onSlowWrite : null;
         this.#slowWriteMs = Number(slowWriteMs) > 0 ? Number(slowWriteMs) : 1000;
         this.#backend = backend;
@@ -58,6 +59,34 @@ export default class WriteCoordinator {
         const context = this.#writeContext.getStore();
         if (context?.active) { context.events.push(() => tree.emit(eventName, payload)); return; }
         tree.emit(eventName, payload);
+    }
+
+    /** True when the host installed a journal sink; writers skip building entries otherwise. */
+    get journaling() { return this.#onJournal !== null; }
+
+    /**
+     * Report one document mutation to the host's journal sink, after its
+     * transaction commits. Events tell listeners what to react to and a caller
+     * can switch them off (`emitEvent: false`); the journal is the record of
+     * what was written, so every document write reports here.
+     *
+     * @param {Object} entry
+     * @param {'insert'|'update'|'move'|'link'|'unlink'|'delete'} entry.op
+     * @param {number[]} entry.ids
+     * @param {Array<Object|null>} [entry.documents] - aligned with ids; for a
+     *   delete, the documents as they were before it
+     * @param {Object|null} [entry.context] - context selector or changed paths
+     * @param {Object|null} [entry.directory] - directory selector or changed paths
+     * @param {string[]} [entry.features]
+     * @param {Array<{id:number, from:string[], to:string[]}>} [entry.moves]
+     * @param {Object|null} [entry.provenance] - { origin, causedBy, depth }
+     * @param {boolean} [entry.silent] - the write emitted no events
+     */
+    journal(entry) {
+        if (!this.#onJournal || !entry?.ids?.length) { return; }
+        const sink = this.#onJournal;
+        const record = { ...entry, at: Date.now() };
+        this.afterCommit(() => { try { sink(record); } catch { /* a journal sink never breaks a write */ } });
     }
 
     // External indexes cannot join LMDB. Queue their work only after the

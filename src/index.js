@@ -249,6 +249,8 @@ class SynapsD extends EventEmitter {
             // than slowWriteMs, naming the ops that held it meanwhile.
             onSlowWrite: options.onSlowWrite,
             slowWriteMs: options.slowWriteMs,
+            // Record of every committed document write (see WriteCoordinator.journal).
+            onJournal: options.onJournal,
         });
         // FTS rows, vectors and their compaction: written behind the user's
         // write, off the write lock (see SearchWriteQueue).
@@ -875,6 +877,7 @@ class SynapsD extends EventEmitter {
             this.#emitEvent(EVENTS.DOCUMENT_UPDATED, createEvent(EVENTS.DOCUMENT_UPDATED, {
                 id: docId, document: storedDocument, reason: 'relations',
             }));
+            this.#writes.journal({ op: 'update', ids: [docId], documents: [storedDocument], reason: 'relations' });
         });
         return true;
     }

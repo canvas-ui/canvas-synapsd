@@ -109,6 +109,10 @@ export default class DocumentDeletion {
         for (const { index, id } of toDelete) {
             result.successful.push({ index, id });
         }
+        this.#writes.journal({
+            op: 'delete', ids: deletedIds, documents: toDelete.map(({ document }) => document),
+            provenance: normalizeProvenance(options.provenance), silent: !emitEvent,
+        });
 
         // One event per op: single for a lone doc, batch otherwise (avoids a
         // socket-emit storm on large purges).
@@ -163,6 +167,7 @@ export default class DocumentDeletion {
         if (transactionSuccess) {
             // Queued Lance cleanup; the id is recycled only once it is clean.
             this.#recycleWhenClean([docId]);
+            this.#writes.journal({ op: 'delete', ids: [docId], documents: [document], provenance, silent: !emitEvent });
 
             if (emitEvent) {
                 this.#writes.emit(EVENTS.DOCUMENT_DELETED, createEvent(EVENTS.DOCUMENT_DELETED, { id: docId, reason: 'deleted', ...(provenance || {}) }));

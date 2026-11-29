@@ -81,7 +81,7 @@ export default class MembershipWriter {
             for (const key of schemaBitmapKeys(doc)) {
                 if (!docFeatures.includes(key)) { docFeatures.push(key); }
             }
-            toProcess.push({ index, id, docFeatures });
+            toProcess.push({ index, id, docFeatures, doc });
         }
 
         if (toProcess.length === 0) { return result; }
@@ -104,6 +104,14 @@ export default class MembershipWriter {
 
         for (const { index, id, alreadyLinked } of toProcess) {
             result.successful.push({ index, id, alreadyLinked });
+        }
+        if (this.#writes.journaling) {
+            const linked = toProcess.filter(entry => !entry.alreadyLinked);
+            this.#writes.journal({
+                op: 'link', ids: linked.map(e => e.id), documents: linked.map(e => e.doc),
+                context: contextSpec, directory: directorySpec, features: featureBitmaps,
+                provenance: normSpec.provenance,
+            });
         }
 
         // One event per op, not per document: a lone doc gets a single event,
@@ -193,6 +201,10 @@ export default class MembershipWriter {
         await this.#writes.withDeferredMembership(async () => {
             await this.#derived.indexDocument(numericId, contextSpec, directorySpec, featureBitmaps);
         });
+        this.#writes.journal({
+            op: 'link', ids: [numericId], documents: [storedDocument], context: contextSpec, directory: directorySpec,
+            features: requestedFeatures, provenance, silent: !emitEvent,
+        });
 
         if (emitEvent) {
             const treeType = contextSpec ? 'context' : (directorySpec ? 'directory' : null);
@@ -259,11 +271,12 @@ export default class MembershipWriter {
 
         const keys = [tree.rootLayer?.id, ...ticked].filter(Boolean).map((id) => collection.makeKey(id));
         await this.#writes.withDeferredMembership(() => this.#writes.addDocumentMembership(numericId, keys));
+        const covered = tree.pathsCoveredByLayers(ticked);
+        const leaves = covered.filter((p) => !covered.some((q) => q.startsWith(`${p}/`)));
+        const contextSpec = { tree: tree.id, path: leaves };
+        this.#writes.journal({ op: 'link', ids: [numericId], documents: [storedDocument], context: contextSpec, silent: !emitEvent });
 
         if (emitEvent) {
-            const covered = tree.pathsCoveredByLayers(ticked);
-            const leaves = covered.filter((p) => !covered.some((q) => q.startsWith(`${p}/`)));
-            const contextSpec = { tree: tree.id, path: leaves };
             this.#writes.emitTreeEvent(tree, EVENTS.TREE_DOCUMENT_INSERTED, createEvent(EVENTS.TREE_DOCUMENT_INSERTED, {
                 documentId: numericId,
                 contextSpec,
@@ -305,10 +318,14 @@ export default class MembershipWriter {
 
         const keys = unticked.map((id) => collection.makeKey(id));
         await this.#writes.withDeferredMembership(() => this.#writes.removeDocumentMembership(numericId, keys));
+        const covered = tree.pathsCoveredByLayers(unticked);
+        const leaves = covered.filter((p) => !covered.some((q) => q.startsWith(`${p}/`)));
+        this.#writes.journal({
+            op: 'unlink', ids: [numericId], documents: [storedDocument],
+            context: { tree: tree.id, path: leaves }, recursive: true, silent: !emitEvent,
+        });
 
         if (emitEvent) {
-            const covered = tree.pathsCoveredByLayers(unticked);
-            const leaves = covered.filter((p) => !covered.some((q) => q.startsWith(`${p}/`)));
             this.#writes.emit(EVENTS.DOCUMENT_UNLINKED, createEvent(EVENTS.DOCUMENT_UNLINKED, {
                 id: numericId,
                 document: storedDocument,
@@ -436,6 +453,12 @@ export default class MembershipWriter {
         for (const { index, id } of validEntries) {
             result.successful.push({ index, id });
         }
+        this.#writes.journal({
+            op: 'unlink', ids: validEntries.map(e => e.id),
+            context: removedContextPaths.length ? { tree: contextSpec?.tree ?? contextSpec?.treeId ?? null, path: removedContextPaths } : null,
+            directory: removedDirectoryPaths.length ? { tree: directorySpec?.tree ?? directorySpec?.treeId ?? null, path: removedDirectoryPaths } : null,
+            features: featureKeys, recursive, provenance: normSpec.provenance,
+        });
 
         // One event per op: single for a lone doc, batch otherwise (avoids a
         // socket-emit storm on large bulk removes).
@@ -554,6 +577,12 @@ export default class MembershipWriter {
                     await this.#writes.removeDocumentMembership(docId, Array.from(new Set(layersToRemove)));
                 });
                 debug(`unlink: Removed doc ${docId} from ${layersToRemove.length} layers via Synapses`);
+                this.#writes.journal({
+                    op: 'unlink', ids: [docId],
+                    context: removedContextPaths.length ? { tree: contextSpec?.tree ?? contextSpec?.treeId ?? null, path: removedContextPaths } : null,
+                    directory: removedDirectoryPaths.length ? { tree: directorySpec?.tree ?? directorySpec?.treeId ?? null, path: removedDirectoryPaths } : null,
+                    features: featureKeys, recursive: Boolean(options.recursive), provenance,
+                });
             }
 
             const delta = membershipDelta(

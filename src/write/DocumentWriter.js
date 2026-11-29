@@ -318,6 +318,17 @@ export default class DocumentWriter {
             }));
         }
 
+        if (this.#writes.journaling) {
+            const byId = new Map(prepared.map(p => [p.parsed.id, p.parsed]));
+            const journal = (op, ids, extra = {}) => this.#writes.journal({
+                op, ids, documents: ids.map(id => byId.get(id) ?? null),
+                context: contextSpec, directory: directorySpec, provenance: normSpec.provenance, ...extra,
+            });
+            journal('insert', insertedIds);
+            journal('update', updatedIds);
+            journal('move', moves.map(move => move.id), { moves });
+        }
+
         if (spec.returnDetails === true) {
             return inputs.map(({ entry, reused }) => {
                 const created = !entry.existing && !reused;
@@ -372,6 +383,12 @@ export default class DocumentWriter {
 
         // FTS row: queued (write-behind), see SearchWriteQueue.
         this.#writes.afterCommit(() => this.#searchQueue.upsertText([parseInitializeDocument(parsedDocument)]));
+        // Content that is already stored resolves to its document: a new
+        // placement of it, not a new document.
+        this.#writes.journal({
+            op: storedDocument ? 'link' : 'insert', ids: [parsedDocument.id], documents: [parsedDocument],
+            context: contextSpec, directory: directorySpec, provenance, silent: !emitEvent,
+        });
 
         if (emitEvent) {
             const { tree: contextTree } = this.#trees.resolveSelection('context', contextSpec, '/');
@@ -434,6 +451,11 @@ export default class DocumentWriter {
 
         try {
             await this.#commitChanges([change]);
+            this.#writes.journal({
+                op: moved ? 'move' : 'update', ids: [updatedDocument.id], documents: [updatedDocument],
+                context: contextSpec, directory: directorySpec, provenance, silent: !emitEvent,
+                ...(moved ? { moves: [{ id: updatedDocument.id, from: moved.from, to: moved.to }] } : {}),
+            });
 
             if (emitEvent) {
                 const event = moved ? EVENTS.DOCUMENT_MOVED : EVENTS.DOCUMENT_UPDATED;
@@ -544,6 +566,22 @@ export default class DocumentWriter {
         }
 
         const storedIds = prepared.map(p => p.parsed.id);
+        if (this.#writes.journaling) {
+            // One entry per folder, so each document is recorded where it landed.
+            const byPath = new Map();
+            for (const { parsed, directorySpecs } of prepared) {
+                for (const directory of directorySpecs) {
+                    if (!byPath.has(directory.path)) { byPath.set(directory.path, []); }
+                    byPath.get(directory.path).push(parsed);
+                }
+            }
+            for (const [dirPath, documents] of byPath) {
+                this.#writes.journal({
+                    op: 'insert', ids: documents.map(d => d.id), documents,
+                    context: null, directory: { tree: treeName, path: dirPath }, silent: !emitEvent,
+                });
+            }
+        }
 
         if (emitEvent) {
             const directoryPaths = [...new Set(prepared.flatMap(p => p.directorySpecs.map(d => d?.path)).filter(Boolean))];

@@ -1267,6 +1267,30 @@ const recentDocs = await db.list({
 });
 ```
 
+The CRUD timelines answer which live documents were created or updated in a range. They hold one instant per document, so they do not record who wrote, where a document was filed, or what a deleted document was. The write journal covers that.
+
+### Write journal
+
+Pass `onJournal` to receive one entry for every committed document write. A caller can switch events off with `emitEvent: false`; the journal still reports the write. Entries arrive after the transaction commits, and a rolled-back `batch()` reports nothing.
+
+```js
+const db = new SynapsD({ path, onJournal: (entry) => log.append(entry) });
+```
+
+| Field | Meaning |
+|---|---|
+| `op` | `insert`, `update`, `move`, `link`, `unlink` or `delete` |
+| `ids` | the documents written |
+| `documents` | aligned with `ids` when the writer had them loaded. A `delete` carries the documents as they were before it. Treat them as read-only |
+| `context`, `directory` | the selector the write named, or for an `unlink` the paths it removed |
+| `features` | feature keys ticked or unticked by a `link` or `unlink` |
+| `moves` | `{ id, from, to }` location URLs, on a `move` |
+| `provenance` | `{ origin, causedBy, depth }` when the caller supplied it |
+| `silent` | the write emitted no events |
+| `at` | epoch milliseconds |
+
+SynapsD does not store the journal. The host decides where it goes. A sink that throws does not fail the write.
+
 ### Reserved content timelines
 
 - **`content`**: when the content itself came into existence (EXIF capture date for photos).
