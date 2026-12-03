@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import debugInstance from 'debug';
 import { ArgumentError } from '../../utils/errors.js';
+import { foldSearchText } from '../../utils/search-text.js';
 const debug = debugInstance('canvas:synapsd:lance-index');
 import * as lancedb from '@lancedb/lancedb';
 const { MatchQuery, BooleanQuery, Operator, Occur } = lancedb;
@@ -57,7 +58,6 @@ function tokenizeWords(text) {
     if (typeof text !== 'string') { return []; }
     const min = IS_NGRAM ? FTS_INDEX_CONFIG.ngramMinLength : 1;
     return text
-        .toLowerCase()
         .split(/[^\p{L}\p{N}]+/u)
         .filter(t => t.length >= min && t.length <= FTS_INDEX_CONFIG.maxTokenLength);
 }
@@ -65,14 +65,14 @@ function tokenizeWords(text) {
 /**
  * The search-text grammar every caller shares (UI, REST, MCP, CLI): a
  * double-quoted segment is a phrase that must occur verbatim (a case- and
- * accent-insensitive substring; an unclosed quote runs to the end), everything
- * else is a bare word. A `-` or `!` in front of a word or phrase excludes
- * documents containing it. `match: 'exact'` makes the whole string one phrase.
+ * accent-insensitive substring, see foldSearchText; an unclosed quote runs to
+ * the end), everything else is a bare word. A `-` or `!` in front of a word or
+ * phrase excludes documents containing it. `match: 'exact'` makes the whole string one phrase.
  * @returns {{ phrases: string[], words: string[], excludedPhrases: string[], excludedWords: string[] }}
  */
 export function parseSearchText(queryString, { match } = {}) {
     const parsed = { phrases: [], words: [], excludedPhrases: [], excludedWords: [] };
-    const text = typeof queryString === 'string' ? queryString.trim() : '';
+    const text = typeof queryString === 'string' ? foldSearchText(queryString).trim() : '';
     if (!text) { return parsed; }
     if (match === 'exact') {
         const phrase = text.replace(/^"+|"+$/g, '').trim();
@@ -134,11 +134,6 @@ export function isIdentifierQuery(queryString) {
     return identifiers * 2 >= tokens.length;
 }
 
-// Case + accent folding for the phrase verification, mirroring the index's
-// lowercase + asciiFolding so "café" and "cafe" meet on both sides.
-function foldText(text) {
-    return String(text).normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase();
-}
 // Ranked hits are verified in id-batches of this size until the page is full.
 const PHRASE_VERIFY_CHUNK = 200;
 // Row budget for an unpaged (limit 0) FTS query.
@@ -185,7 +180,7 @@ class LanceIndex {
             id: doc.id,
             schema: doc.schema,
             updatedAt: doc.updatedAt,
-            fts_text: Array.isArray(ftsArray) ? ftsArray.join('\n') : '',
+            fts_text: Array.isArray(ftsArray) ? foldSearchText(ftsArray.join('\n')) : '',
         };
     }
 
@@ -277,13 +272,7 @@ class LanceIndex {
         const rowsById = new Map();
         for (const doc of docs) {
             if (!doc || !doc.id) { continue; }
-            const ftsArray = typeof doc.generateFtsData === 'function' ? doc.generateFtsData() : null;
-            rowsById.set(Number(doc.id), {
-                id: doc.id,
-                schema: doc.schema,
-                updatedAt: doc.updatedAt,
-                fts_text: Array.isArray(ftsArray) ? ftsArray.join('\n') : '',
-            });
+            rowsById.set(Number(doc.id), this.#row(doc));
         }
 
         const rows = Array.from(rowsById.values());
@@ -307,15 +296,7 @@ class LanceIndex {
     async upsert(doc) {
         if (!this.#table || !doc || !doc.id) { return; }
 
-        const ftsArray = typeof doc.generateFtsData === 'function' ? doc.generateFtsData() : null;
-        const ftsText = Array.isArray(ftsArray) ? ftsArray.join('\n') : '';
-
-        const row = {
-            id: doc.id,
-            schema: doc.schema,
-            updatedAt: doc.updatedAt,
-            fts_text: ftsText,
-        };
+        const row = this.#row(doc);
 
         if ((await this.#idsWithRows([doc.id])).length) {
             try { await this.#table.delete?.(`id = ${doc.id}`); } catch (_) { }
@@ -593,8 +574,8 @@ class LanceIndex {
      * there are. Order is preserved.
      */
     async #verifyText(rankedIds, { phrases, excludedPhrases, excludedWords }, need) {
-        const needles = phrases.map(foldText);
-        const forbidden = [...excludedPhrases, ...excludedWords].map(foldText);
+        const needles = phrases.map(foldSearchText);
+        const forbidden = [...excludedPhrases, ...excludedWords].map(foldSearchText);
         const survivors = [];
         let i = 0;
         while (i < rankedIds.length && survivors.length < need) {
@@ -607,7 +588,7 @@ class LanceIndex {
                 debug(`verifyText: row read failed, keeping gram verdict: ${e.message}`);
                 return survivors.concat(rankedIds.slice(i - chunk.length));
             }
-            const texts = new Map(rows.map((r) => [Number(r.id), foldText(r[this.#ftsColumn] || '')]));
+            const texts = new Map(rows.map((r) => [Number(r.id), foldSearchText(r[this.#ftsColumn] || '')]));
             for (const id of chunk) {
                 const text = texts.get(id);
                 if (text !== undefined && needles.every((n) => text.includes(n)) && !forbidden.some((n) => text.includes(n))) { survivors.push(id); }

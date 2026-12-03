@@ -28,6 +28,8 @@ const ROWS = [
     row(7, 'Invoice from Augmentd s.r.o. for consulting'),
     row(8, 'Augmentd Labs s.r.o. roadmap'),
     row(9, 'Café Augmentd window'),
+    row(10, '/foo/bar/baz/Nákup'.normalize('NFD')), // decomposed, as macOS writes file names
+    row(11, 'Łódź Trip'),
 ];
 
 const CASES = [
@@ -36,6 +38,12 @@ const CASES = [
     ['pelican', [4]],           // repeated term
     ['ireland', [5]],           // substring of a concatenated word
     ['cafe', [6, 9]],           // accent folding
+    ['nakup', [10]],            // folds a decomposed accent in the text…
+    ['Nákup', [10]],            // …a composed one in the query…
+    ['Nákup'.normalize('NFD'), [10]], // …and a decomposed one in the query
+    ['NAKUP', [10]],
+    ['lodz', [11]],             // letters without a decomposition (Ł)
+    ['"lodz trip"', [11]],
     ['summer window', [3]],     // multi-word: every word (AND)…
     ['pelican winter', [1, 4]], // …widening to any word when AND finds nothing
     ['augmentd window', [9]],   // words shorter than a gram are dropped, not required
