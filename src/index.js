@@ -1297,58 +1297,34 @@ class SynapsD extends EventEmitter {
         }, { atomicMemberships: true }));
     }
 
-    async listDocumentTreePaths(id, treeNameOrId) {
+    /**
+     * Every place a document is filed: `[{ tree, treeId, type, paths }]`, one
+     * entry per tree in `listTrees()` order. A context tree entry also carries
+     * `layers`, the ids of the layers the document holds there (root
+     * excluded); its `paths` are the paths those layers cover. One read of the
+     * reverse index answers for all trees.
+     */
+    async listDocumentPlacements(id) {
         if (!id) { throw new Error('Document ID required'); }
-        const tree = this.getTree(treeNameOrId);
-        if (!tree) {
-            throw new Error(`Tree not found: ${treeNameOrId}`);
-        }
-        if (tree.type !== 'directory') {
-            throw new Error(`Tree "${tree.name}" is not a directory tree`);
-        }
-
-        const collection = this.#trees.directoryCollection(tree.id);
-        const layerKeys = await this.#synapses.listSynapses(id);
-        // Synapse keys are stored normalized (lowercased); the raw collection
-        // prefix carries the uppercase ULID tree id, so normalize to compare.
-        const prefix = BitmapIndex.normalizeKey(collection.prefix);
-        const paths = [];
-
-        for (const layerKey of layerKeys) {
-            if (!layerKey.startsWith(prefix)) {
-                continue;
-            }
-            const nodeId = layerKey.slice(prefix.length);
-            // Node ids are uppercase ULIDs but arrive lowercased through key
-            // normalization — try both casings.
-            const path = await tree.getPathByNodeId(nodeId)
-                ?? await tree.getPathByNodeId(nodeId.toUpperCase());
-            if (path) {
-                paths.push(path);
-            }
-        }
-
-        return Array.from(new Set(paths));
+        return this.#trees.documentPlacements(this.#synapses.keysOf(id));
     }
 
-    async listDocumentTreeMemberships(id, treeNameOrId) {
+    async #documentPlacement(id, treeNameOrId, type = null) {
         if (!id) { throw new Error('Document ID required'); }
         const tree = this.getTree(treeNameOrId);
-        if (!tree) {
-            throw new Error(`Tree not found: ${treeNameOrId}`);
-        }
+        if (!tree) { throw new Error(`Tree not found: ${treeNameOrId}`); }
+        if (type && tree.type !== type) { throw new Error(`Tree "${tree.name}" is not a ${type} tree`); }
+        return this.#trees.documentPlacement(tree.id, this.#synapses.keysOf(id));
+    }
 
-        const layerKeys = await this.#synapses.listSynapses(id);
-        if (tree.type === 'directory') {
-            return await this.listDocumentTreePaths(id, tree.id);
-        }
+    /** Paths a document is filed under in one directory tree. */
+    async listDocumentTreePaths(id, treeNameOrId) {
+        return (await this.#documentPlacement(id, treeNameOrId, 'directory')).paths;
+    }
 
-        const collection = this.#trees.contextCollection(tree.id);
-        const prefix = BitmapIndex.normalizeKey(collection.prefix);
-        const layerIds = layerKeys
-            .filter((layerKey) => layerKey.startsWith(prefix))
-            .map((layerKey) => layerKey.slice(prefix.length));
-        return tree.pathsCoveredByLayers(layerIds);
+    /** Paths a document is filed under in one tree of either kind. */
+    async listDocumentTreeMemberships(id, treeNameOrId) {
+        return (await this.#documentPlacement(id, treeNameOrId)).paths;
     }
 
     /**
@@ -1358,20 +1334,7 @@ class SynapsD extends EventEmitter {
      * put this one back, and to `unlinkContextLayers` to remove it.
      */
     async listDocumentContextLayers(id, treeNameOrId) {
-        if (!id) { throw new Error('Document ID required'); }
-        const tree = this.getTree(treeNameOrId);
-        if (!tree) { throw new Error(`Tree not found: ${treeNameOrId}`); }
-        if (tree.type !== 'context') { throw new Error(`Tree "${tree.name}" is not a context tree`); }
-
-        const prefix = BitmapIndex.normalizeKey(this.#trees.contextCollection(tree.id).prefix);
-        const ids = [];
-        for (const key of await this.#synapses.listSynapses(id)) {
-            if (!key.startsWith(prefix)) { continue; }
-            const raw = key.slice(prefix.length);
-            const layer = tree.getLayerById(raw) ?? tree.getLayerById(raw.toUpperCase());
-            if (layer && layer.id !== tree.rootLayer?.id) { ids.push(layer.id); }
-        }
-        return ids;
+        return (await this.#documentPlacement(id, treeNameOrId, 'context')).layers;
     }
 
     async linkContextLayers(id, treeNameOrId, layerIds, options = {}) {

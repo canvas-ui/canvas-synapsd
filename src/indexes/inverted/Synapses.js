@@ -102,10 +102,60 @@ export default class Synapses {
      * @returns {Promise<string[]>} Array of layer IDs
      */
     async listSynapses(docId) {
-        if (!docId) { return []; }
+        return this.keysOf(docId);
+    }
 
-        const layers = await this.dataset.get(docId);
+    /**
+     * The same answer without a promise: the read itself is synchronous.
+     *
+     * @param {number} docId
+     * @returns {string[]}
+     */
+    keysOf(docId) {
+        if (!docId) { return []; }
+        const layers = this.dataset.get(docId);
         return Array.isArray(layers) ? layers : [];
+    }
+
+    /**
+     * Add membership keys to many documents, for a caller that has already
+     * changed the bitmaps as a whole: a copied folder, a merged layer. Keys
+     * are bitmap keys as stored, in lower case.
+     *
+     * @param {Iterable<number>} docIds
+     * @param {string[]} layerIds
+     */
+    async addToMany(docIds, layerIds) {
+        await this.#rewriteMany(docIds, (held) => {
+            const added = layerIds.filter((key) => !held.includes(key));
+            return added.length ? [...held, ...added] : null;
+        });
+    }
+
+    /**
+     * Take membership keys away from many documents: the reverse of `addToMany`.
+     *
+     * @param {Iterable<number>} docIds
+     * @param {string[]} layerIds
+     */
+    async removeFromMany(docIds, layerIds) {
+        const gone = new Set(layerIds);
+        await this.#rewriteMany(docIds, (held) => {
+            const kept = held.filter((key) => !gone.has(key));
+            return kept.length === held.length ? null : kept;
+        });
+    }
+
+    // `rewrite` gives the new entry of a document, or null to leave it alone.
+    async #rewriteMany(docIds, rewrite) {
+        let writes = [];
+        for (const docId of docIds) {
+            const next = rewrite(this.keysOf(docId));
+            if (!next) { continue; }
+            writes.push(next.length ? this.dataset.put(docId, next) : this.dataset.remove(docId));
+            if (writes.length >= 1000) { await Promise.all(writes); writes = []; }
+        }
+        await Promise.all(writes);
     }
 
     /**

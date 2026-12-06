@@ -3,6 +3,7 @@
 import { ulid } from 'ulid';
 import debugInstance from 'debug';
 import PrefixedStore from '../utils/PrefixedStore.js';
+import { normalizeBitmapKey } from '../indexes/bitmaps/lib/keys.js';
 import { EVENTS, createEvent } from '../utils/events.js';
 
 const debug = debugInstance('canvas:synapsd');
@@ -17,6 +18,9 @@ export default class TreeRegistry {
     #treeCache = new Map();
     #treeMetadata = new Map();
     #defaultTreeIds = { context: null, directory: null };
+    // Membership key prefix of every tree, built when first asked for and
+    // dropped when a tree is created, deleted or the registry is loaded.
+    #membershipScopes = null;
 
     constructor({ internalStore, bitmapIndex, createTreeInstance, publish, onContextCollection }) {
         this.#internalStore = internalStore;
@@ -94,6 +98,7 @@ export default class TreeRegistry {
 
         await this.#internalStore.put(this.#treeMetaKey(meta.id), meta);
         this.#treeMetadata.set(meta.id, meta);
+        this.#membershipScopes = null;
         if (meta.isDefault || !this.#defaultTreeIds[type]) {
             this.#defaultTreeIds[type] = meta.id;
         }
@@ -114,6 +119,7 @@ export default class TreeRegistry {
         await this.#deleteTreeStorage(meta);
         this.#treeMetadata.delete(meta.id);
         this.#treeCache.delete(meta.id);
+        this.#membershipScopes = null;
         if (this.#defaultTreeIds[meta.type] === meta.id) {
             this.#defaultTreeIds[meta.type] = null;
             const next = (await this.listTrees(meta.type))[0];
@@ -138,6 +144,80 @@ export default class TreeRegistry {
         if (cached) { cached.name = meta.name; }
         this.#publish(EVENTS.TREE_RENAMED, createEvent(EVENTS.TREE_RENAMED, { treeId: meta.id, treeName: meta.name, treeType: meta.type }));
         return meta;
+    }
+
+    /**
+     * Every place a document is filed, from the membership keys its reverse
+     * index entry holds: one entry per tree, in `listTrees()` order, as
+     * `{ tree, treeId, type, paths }`. A context tree entry also carries
+     * `layers`, the ids of the layers held there without the root layer;
+     * `paths` are the paths those layers cover.
+     */
+    documentPlacements(membershipKeys) {
+        const { trees } = this.#scopes();
+        const held = this.#heldPerTree(membershipKeys);
+        return trees.map((scope, index) => this.#placement(scope, held[index]));
+    }
+
+    /** The entry `documentPlacements` gives for one tree. */
+    documentPlacement(nameOrId, membershipKeys) {
+        const tree = this.getTree(nameOrId);
+        if (!tree) { throw new Error(`Tree not found: ${nameOrId}`); }
+        const { trees } = this.#scopes();
+        const index = trees.findIndex((scope) => scope.meta.id === tree.id);
+        return this.#placement(trees[index], this.#heldPerTree(membershipKeys)[index]);
+    }
+
+    #scopes() {
+        if (!this.#membershipScopes) {
+            const trees = [];
+            const byPrefix = new Map();
+            for (const meta of this.#treeMetadata.values()) {
+                const collection = meta.type === 'directory' ? this.directoryCollection(meta.id) : this.contextCollection(meta.id);
+                byPrefix.set(normalizeBitmapKey(collection.prefix), trees.length);
+                trees.push({ meta, tree: this.#instantiateTree(meta) });
+            }
+            this.#membershipScopes = { trees, byPrefix };
+        }
+        return this.#membershipScopes;
+    }
+
+    // Splits membership keys by the tree they belong to; what is left of each
+    // key is the node or layer id in lower case. A membership key is
+    // `vfs/<tree>/<node>` or `context/<tree>/<layer>`; tags, features and the
+    // rest are skipped by their first letter.
+    #heldPerTree(membershipKeys) {
+        const { trees, byPrefix } = this.#scopes();
+        const held = trees.map(() => []);
+        for (const key of membershipKeys) {
+            const first = key.charCodeAt(0);
+            if (first !== 118 && first !== 99) { continue; }
+            const cut = key.indexOf('/', key.indexOf('/') + 1);
+            if (cut < 0) { continue; }
+            const index = byPrefix.get(key.slice(0, cut + 1));
+            if (index !== undefined) { held[index].push(key.slice(cut + 1)); }
+        }
+        return held;
+    }
+
+    #placement({ meta, tree }, keys) {
+        const placement = { tree: meta.name, treeId: meta.id, type: meta.type, paths: [] };
+        if (meta.type === 'directory') {
+            for (const key of keys) {
+                const path = tree.getPathByNodeKey(key);
+                if (path && !placement.paths.includes(path)) { placement.paths.push(path); }
+            }
+            return placement;
+        }
+        placement.layers = [];
+        if (keys.length === 0) { return placement; }
+        placement.paths = tree.pathsCoveredByLayers(keys);
+        const rootId = tree.rootLayer?.id;
+        for (const key of keys) {
+            const layer = tree.getLayerByKey(key);
+            if (layer && layer.id !== rootId) { placement.layers.push(layer.id); }
+        }
+        return placement;
     }
 
     getTreePaths(nameOrId) {
@@ -172,6 +252,7 @@ export default class TreeRegistry {
 
     async #loadTreeRegistry() {
         this.#treeMetadata.clear();
+        this.#membershipScopes = null;
         this.#defaultTreeIds = { context: null, directory: null };
 
         const treeIds = new Set();

@@ -154,6 +154,12 @@ class ContextTree extends EventEmitter {
         return this.#layerIndex.getLayerByID(id);
     }
 
+    /** The stored layer a membership bitmap key names; keys carry layer ids in lower case. */
+    getLayerByKey(key) {
+        if (!this.#initialized) { throw new Error('ContextTree not initialized'); }
+        return this.#layerIndex.getLayerByKey(key);
+    }
+
     getPathByLayerId(id) {
         if (!this.#initialized) { throw new Error('ContextTree not initialized'); }
         if (!id) { return null; }
@@ -185,21 +191,40 @@ class ContextTree extends EventEmitter {
      * Paths whose every layer is in `layerIds`: the paths a document holding
      * exactly those layers is filed under. A layer shared by several paths
      * (`2026` under `/Fotky` and `/Cestovanie`) only counts where the rest of
-     * the path is held too. Layer ids compare case-insensitively because
-     * bitmap keys are stored normalized.
+     * the path is held too. Ids are accepted as stored or in the lower case
+     * of a bitmap key.
+     *
+     * The walk looks the held layers up among a node's children, so its cost
+     * follows the number of layers held and paths covered, whatever the width
+     * of the tree.
      *
      * @param {Iterable<string>} layerIds
      * @returns {Array<string>} paths in tree order, ancestors before descendants
      */
     pathsCoveredByLayers(layerIds) {
         if (!this.#initialized) { throw new Error('ContextTree not initialized'); }
-        const held = new Set(Array.from(layerIds ?? [], (id) => String(id).toLowerCase()));
+        // A node is keyed by its layer's id as stored: a ULID in upper case, or
+        // a fixed id in lower case.
+        const held = new Set();
+        for (const id of layerIds ?? []) {
+            const text = String(id);
+            held.add(text).add(text.toUpperCase()).add(text.toLowerCase());
+        }
         const paths = [];
-        if (this.rootLayer?.id && held.has(String(this.rootLayer.id).toLowerCase())) { paths.push('/'); }
+        if (this.rootLayer?.id && held.has(String(this.rootLayer.id))) { paths.push('/'); }
 
         const descend = (node, parentPath) => {
-            for (const child of node.getSortedChildren()) {
-                if (!held.has(String(child.id).toLowerCase())) { continue; }
+            const covered = [];
+            if (node.children.size <= held.size) {
+                for (const child of node.children.values()) { if (held.has(child.id)) { covered.push(child); } }
+            } else {
+                for (const id of held) {
+                    const child = node.children.get(id);
+                    if (child) { covered.push(child); }
+                }
+            }
+            if (covered.length > 1) { covered.sort((a, b) => a.payload.name.localeCompare(b.payload.name)); }
+            for (const child of covered) {
                 const path = `${parentPath}/${child.payload.name}`;
                 paths.push(path);
                 descend(child, path);
@@ -338,6 +363,19 @@ class ContextTree extends EventEmitter {
         };
     }
 
+    // A merge or a subtraction changes whole bitmaps: every document of the
+    // source layer gains or loses the target layers. Each document's reverse
+    // index entry names the layers it holds, so it is changed to match.
+    async #followInReverseIndex(action, sourceId, targetIds) {
+        const synapses = this.#db?.synapses;
+        if (!synapses || targetIds.length === 0) { return; }
+        const source = await this.#bitmapCollection.getBitmap(sourceId, false);
+        if (!source || source.size === 0) { return; }
+        const sourceKey = this.#bitmapCollection.makeKey(sourceId);
+        const keys = targetIds.map((id) => this.#bitmapCollection.makeKey(id)).filter((key) => key !== sourceKey);
+        if (keys.length) { await synapses[action](source.toArray(), keys); }
+    }
+
     async mergeLayer(layerId, layerArray) {
         if (!this.#bitmapCollection) { throw new Error('Bitmap collection not passed to ContextTree, functionality not available'); }
         try {
@@ -363,6 +401,7 @@ class ContextTree extends EventEmitter {
             }
 
             const affected = await this.#bitmapCollection.mergeBitmap(sourceLayer.id, targetIds);
+            await this.#followInReverseIndex('addToMany', sourceLayer.id, targetIds);
             this.#emitTreeEvent(EVENTS.TREE_LAYER_MERGED, {
                 source: sourceLayer.name,
                 targets: targetIds,
@@ -400,6 +439,7 @@ class ContextTree extends EventEmitter {
             }
 
             const affected = await this.#bitmapCollection.subtractBitmap(sourceLayer.id, targetIds);
+            await this.#followInReverseIndex('removeFromMany', sourceLayer.id, targetIds);
             this.#emitTreeEvent(EVENTS.TREE_LAYER_SUBTRACTED, {
                 source: sourceLayer.name,
                 targets: targetIds,
@@ -449,6 +489,7 @@ class ContextTree extends EventEmitter {
             const affected = targetIds.length
                 ? await this.#bitmapCollection.mergeBitmap(leaf.id, targetIds)
                 : [];
+            await this.#followInReverseIndex('addToMany', leaf.id, targetIds);
             if (targetIds.length) {
                 this.#emitTreeEvent(EVENTS.TREE_LAYER_MERGED, {
                     source: leaf.name,
@@ -484,6 +525,7 @@ class ContextTree extends EventEmitter {
             const affected = targetIds.length
                 ? await this.#bitmapCollection.subtractBitmap(leaf.id, targetIds)
                 : [];
+            await this.#followInReverseIndex('removeFromMany', leaf.id, targetIds);
             if (targetIds.length) {
                 this.#emitTreeEvent(EVENTS.TREE_LAYER_SUBTRACTED, {
                     source: leaf.name,

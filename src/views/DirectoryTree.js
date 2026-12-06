@@ -27,6 +27,9 @@ class DirectoryTree extends EventEmitter {
     #treeName;
     #settings;
     #initialized = false;
+    // Node id -> path. A node is only held together with all of its ancestors,
+    // so a renamed or moved node is always found here when anything below it is.
+    #pathCache = new Map();
 
     constructor(options = {}) {
         super({
@@ -68,7 +71,9 @@ class DirectoryTree extends EventEmitter {
         this.#initialized = true;
     }
 
+    // Called after a rollback: the store no longer holds what was read from it.
     async reload() {
+        this.#pathCache.clear();
         this.root = await this.#loadTree();
     }
 
@@ -146,24 +151,48 @@ class DirectoryTree extends EventEmitter {
         return docs.filter(Boolean);
     }
 
-    async getPathByNodeId(nodeId) {
+    /**
+     * Path of a node, or null when the tree has no such node. Answers are
+     * remembered until a node is renamed, moved or removed.
+     */
+    getPathByNodeId(nodeId) {
         if (!nodeId) { return null; }
         if (nodeId === ROOT_NODE_ID) { return '/'; }
+        const known = this.#pathCache.get(nodeId);
+        if (known !== undefined) { return known; }
 
-        const segments = [];
+        // Climb to the root or to the nearest ancestor whose path is known.
+        const climbed = [];
         const visited = new Set();
+        let above = '';
         let currentId = nodeId;
         while (currentId && currentId !== ROOT_NODE_ID) {
+            const ancestor = this.#pathCache.get(currentId);
+            if (ancestor !== undefined) { above = ancestor; break; }
             if (visited.has(currentId)) { throw this.#corruptNode(currentId); }
             visited.add(currentId);
-            if (visited.size % 128 === 0) { await yieldToIO(); }
             const nodeData = this.#dataStore.get(this.#nodeKey(currentId));
             if (!nodeData) { return null; }
-            segments.unshift(nodeData.name);
+            climbed.push({ id: currentId, name: nodeData.name });
             currentId = nodeData.parentId || ROOT_NODE_ID;
         }
 
-        return segments.length > 0 ? `/${segments.join('/')}` : '/';
+        let path = above;
+        for (let index = climbed.length - 1; index >= 0; index--) {
+            path = `${path}/${climbed[index].name}`;
+            this.#pathCache.set(climbed[index].id, path);
+        }
+        return path;
+    }
+
+    /**
+     * Path of the node a membership bitmap key names. Keys carry node ids in
+     * lower case; stored ids are ULIDs in upper case, or `root`.
+     */
+    getPathByNodeKey(key) {
+        if (!key) { return null; }
+        if (key === ROOT_NODE_ID) { return '/'; }
+        return this.getPathByNodeId(key.toUpperCase()) ?? this.getPathByNodeId(key);
     }
 
     getNodeIdsForPath(path = '/', { recursive = false } = {}) {
@@ -264,7 +293,7 @@ class DirectoryTree extends EventEmitter {
             layerId: layer.id,
             layerName: layer.name,
             layerType: layer.type,
-            path: await this.getPathByNodeId(node.id),
+            path: this.getPathByNodeId(node.id),
             updates: Object.keys(updates || {}),
         });
         return layer;
@@ -515,6 +544,9 @@ class DirectoryTree extends EventEmitter {
         const sourceBitmap = await this.#collection.getBitmap(sourceNode.id, false);
         if (sourceBitmap) {
             await this.#collection.createBitmap(clone.id, sourceBitmap);
+            // The copy holds the documents of its source. Each document's
+            // reverse index entry is what names the folders it is filed in.
+            await this.#db?.synapses?.addToMany(sourceBitmap.toArray(), [this.#collection.makeKey(clone.id)]);
         }
 
         if (recursive) {
@@ -545,6 +577,7 @@ class DirectoryTree extends EventEmitter {
         await this.#cleanupNodeSynapses(node.id);
         await this.#collection.deleteBitmap(node.id).catch(() => null);
         await this.#dataStore.remove(this.#nodeKey(node.id));
+        this.#pathCache.clear();
         removedNodeIds.push(node.id);
         return removedNodeIds;
     }
@@ -614,7 +647,22 @@ class DirectoryTree extends EventEmitter {
         for (const key of ['label', 'description', 'color', 'metadata', 'querySpec', 'lockedBy']) {
             if (node.payload[key] !== undefined) { data[key] = node.payload[key]; }
         }
-        await this.#dataStore.put(this.#nodeKey(node.id), data);
+        // Every rename and move is written here. The check runs once the store
+        // holds the new name, so a path read while it was being written does
+        // not outlive the write.
+        try {
+            await this.#dataStore.put(this.#nodeKey(node.id), data);
+        } finally {
+            if (this.#renamedOrMoved(data)) { this.#pathCache.clear(); }
+        }
+    }
+
+    #renamedOrMoved(data) {
+        const known = this.#pathCache.get(data.id);
+        if (known === undefined) { return false; }
+        const parentId = data.parentId || ROOT_NODE_ID;
+        const parentPath = parentId === ROOT_NODE_ID ? '' : this.#pathCache.get(parentId);
+        return parentPath === undefined || known !== `${parentPath}/${data.name}`;
     }
 
     #nodeKey(nodeId) {

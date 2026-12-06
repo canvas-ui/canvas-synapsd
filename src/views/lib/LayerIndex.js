@@ -15,6 +15,10 @@ class LayerIndex {
 
     #store;
     #nameToLayerMap = new Map();
+    // Stored layers by the lower-case form of their id, the form a membership
+    // bitmap key carries. Kept in step with the store by the two methods that
+    // write and remove layers.
+    #layersByKey = new Map();
     #initialized = false;
 
     constructor(dataStore, _options = {}) {
@@ -142,6 +146,11 @@ class LayerIndex {
     }
 
     hasLayer(id) { return this.hasLayerID(id); }
+
+    /** The stored layer a membership bitmap key names, or undefined. */
+    getLayerByKey(key) {
+        return key ? this.#layersByKey.get(String(key).toLowerCase()) : undefined;
+    }
 
     hasLayerID(id) {
         // Normalize the ID - ensure it has the "layer/" prefix
@@ -405,6 +414,7 @@ class LayerIndex {
         }
         if (persistent) {
             await this.#store.put(this.#constructLayerKey(layer.id), layer);
+            this.#layersByKey.set(String(layer.id).toLowerCase(), layer);
         }
         const normalizedName = this.normalizeLayerName(layer.name);
         this.#nameToLayerMap.set(this.#nameKey(layer.type, normalizedName), layer);
@@ -418,6 +428,7 @@ class LayerIndex {
             throw new Error('Cannot remove invalid layer object.');
         }
         await this.#store.remove(this.#constructLayerKey(layer.id));
+        this.#layersByKey.delete(String(layer.id).toLowerCase());
         const normalizedName = this.normalizeLayerName(layer.name);
         this.#nameToLayerMap.delete(this.#nameKey(layer.type, normalizedName));
         debug(`Removed layer ${layer.id} from DB and map using normalized name: ${normalizedName} and type: ${layer.type}`);
@@ -447,11 +458,13 @@ class LayerIndex {
 
     async #initNameToLayerMap() {
         this.#nameToLayerMap.clear(); // Ensure map is empty before initialization
+        this.#layersByKey.clear();
         const layers = await this.listLayers();
         for (const layerId of layers) {
             try {
                 debug(`Initializing layer ${layerId}`);
                 const layer = await this.getLayerByID(layerId); // Make sure this returns a promise if async
+                if (layer?.id) { this.#layersByKey.set(String(layer.id).toLowerCase(), layer); }
                 if (layer && layer.name) {
                     const normalizedName = this.normalizeLayerName(layer.name);
                     this.#nameToLayerMap.set(this.#nameKey(layer.type, normalizedName), layer);

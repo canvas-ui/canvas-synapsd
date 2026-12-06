@@ -731,11 +731,25 @@ const existsAnywhere = await db.has(id);
 const existsInProjectsTree = await db.has(id, { context: { tree: 'projects', path: '/work/project-a' } });
 const existsWithInboxFeature = await db.has(id, { paths: ['ctx:/work/project-a'], features: ['tag/inbox'] });
 
-await db.listDocumentTreePaths(id, 'projects');
+await db.listDocumentPlacements(id);
+await db.listDocumentTreePaths(id, 'files');
 await db.listDocumentTreeMemberships(id, 'projects');
+await db.listDocumentContextLayers(id, 'projects');
 await db.hasDocumentTreeMembership(id, 'projects');
 await db.getBitmapsForDocument(id);
 ```
+
+`listDocumentPlacements(id)` answers where a document is filed in every tree from one read of its reverse index entry. It returns one entry per tree in `listTrees()` order:
+
+```js
+[
+  { tree: 'projects', treeId: '01J…', type: 'context', paths: ['/', '/work', '/work/project-a'], layers: ['01J…', '01J…'] },
+  { tree: 'files', treeId: '01J…', type: 'directory', paths: ['/clients/acme/2026'] },
+]
+```
+
+A context tree entry carries `layers`, the ids of the layers the document holds there without the root layer, and its `paths` are the paths those layers cover. `listDocumentTreePaths` (directory trees), `listDocumentTreeMemberships` (either kind) and `listDocumentContextLayers` (context trees) give one tree's part of the same answer.
+
 
 ### Update
 
@@ -1620,7 +1634,7 @@ Legacy method names like `findDocuments`, `ftsQuery`, and `insertDocument` are n
 
 ### Trees and schemas
 
-`createTree(name, type?, options?)`, `listTrees(type?)`, `getTree(nameOrId)`, `deleteTree(nameOrId)`, `renameTree(nameOrId, newName)`, `getTreePaths(nameOrId)`, `getTreeJson(nameOrId)`, `getDefaultContextTree()`, `getDefaultDirectoryTree()`, `listDocumentTreePaths(id, tree)`, `listDocumentTreeMemberships(id, tree)`, `hasDocumentTreeMembership(id, tree)`, `migrateDocumentMemberships(fromId, toId, opts?)`
+`createTree(name, type?, options?)`, `listTrees(type?)`, `getTree(nameOrId)`, `deleteTree(nameOrId)`, `renameTree(nameOrId, newName)`, `getTreePaths(nameOrId)`, `getTreeJson(nameOrId)`, `getDefaultContextTree()`, `getDefaultDirectoryTree()`, `listDocumentPlacements(id)`, `listDocumentTreePaths(id, tree)`, `listDocumentTreeMemberships(id, tree)`, `listDocumentContextLayers(id, tree)`, `hasDocumentTreeMembership(id, tree)`, `migrateDocumentMemberships(fromId, toId, opts?)`
 
 `listSchemas(prefix?)`, `getSchema(id)`, `hasSchema(id)`, `getDataSchema(id)`, `getJsonSchema(id)`. Registration itself goes through the `schemaRegistry` singleton (`registerSchema` / `unregisterSchema` / `getSchemaEntry` / `resolveSchemaId`).
 

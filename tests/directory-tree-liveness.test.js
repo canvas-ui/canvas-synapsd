@@ -18,7 +18,7 @@ test('loading a large directory tree gives sockets and timers a turn', async () 
     await tree.initialize();
     expect(heartbeat).toBe(true);
     expect((await tree.listDirectories('/')).length).toBe(children.length);
-    expect(await tree.getPathByNodeId('n1023')).toBe('/folder1023');
+    expect(tree.getPathByNodeId('n1023')).toBe('/folder1023');
     await marker;
 });
 
@@ -40,7 +40,7 @@ test('cyclic parent pointers reject path lookup instead of spinning indefinitely
         { id: 'b', name: 'b', parentId: 'a', childIds: [] },
     ]);
     await tree.initialize();
-    await expect(tree.getPathByNodeId('a')).rejects.toMatchObject({ code: 'CORRUPT_TREE' });
+    expect(() => tree.getPathByNodeId('a')).toThrow(expect.objectContaining({ code: 'CORRUPT_TREE' }));
 });
 
 test('failed reload retains the last complete in-memory tree', async () => {
