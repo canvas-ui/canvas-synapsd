@@ -1577,7 +1577,7 @@ An update that changes a document's location URLs and nothing else (same bytes, 
 > **Deprecated**, removal scheduled for the next major: `link`/`unlink` also emit membership-only `document.updated` / `document.removed` for consumers predating `document.linked`/`unlinked`. Prefer `changed`.
 
 **Tree management**: `tree.created`, `tree.deleted`, `tree.renamed`
-**Tree path**: `tree.path.inserted|moved|copied|removed|locked|unlocked`
+**Tree path**: `tree.path.inserted|moved|copied|removed|locked|unlocked`. A context tree's `tree.path.inserted` carries `createdPaths`, the tree nodes the call added, shallowest first; documents that already carry the layers of one are filed there from then on.
 **Tree layer**: `tree.layer.merged|subtracted|converted|updated`
 **Tree document**: `tree.document.inserted[.batch]`, `tree.document.removed[.batch]`, `tree.document.deleted[.batch]`
 **Tree lifecycle**: `tree.recalculated`, `tree.saved`, `tree.loaded`, `tree.error`
@@ -1616,6 +1616,7 @@ Legacy method names like `findDocuments`, `ftsQuery`, and `insertDocument` are n
 | `openSession(specs?, opts?)` | Long-running refinable/live query session |
 | `getByChecksumString(checksum, options?)` | `options = { parse, schema }` |
 | `has(id, spec?)` / `hasByChecksumString(checksum, spec?)` | Membership probe, no document fetch |
+| `existingIds(ids)` | The ids that name a stored document, wherever it is filed |
 | `resolveCandidates(spec)` | Candidate-set stage: `{ bitmap, keys, collectionKeys, coarse }` |
 | `rank(bitmap, match, opts?)` | Materialize/score stage |
 | `listTreeDocuments(treeNameOrId, options?)` | |

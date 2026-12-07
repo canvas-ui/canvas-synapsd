@@ -311,11 +311,8 @@ class ContextTree extends EventEmitter {
     async deleteLayer(nameOrId) {
         if (!this.#initialized) { throw new Error('ContextTree not initialized'); }
         let layer = null;
-        if (looksLikeId(nameOrId)) {
-            layer = this.getLayerById(nameOrId);
-        } else {
-            layer = this.getLayer(String(nameOrId));
-        }
+        // A name can look like an id (`2024-archive`), so a miss by id is a name.
+        layer = (looksLikeId(nameOrId) ? this.getLayerById(nameOrId) : null) || this.getLayer(String(nameOrId));
         if (!layer) { throw new Error(`Layer not found: ${nameOrId}`); }
 
         // Clean up the associated bitmap (keyed by ULID)
@@ -338,9 +335,7 @@ class ContextTree extends EventEmitter {
     async lockLayer(nameOrId, lockBy) {
         if (!this.#initialized) { throw new Error('ContextTree not initialized'); }
         if (!lockBy) { throw new Error('Locking layer requires a lockBy parameter'); }
-        const layer = looksLikeId(nameOrId)
-            ? this.getLayerById(nameOrId)
-            : this.getLayer(String(nameOrId));
+        const layer = (looksLikeId(nameOrId) ? this.getLayerById(nameOrId) : null) || this.getLayer(String(nameOrId));
         if (!layer) { throw new Error(`Layer not found: ${nameOrId}`); }
         layer.lock(lockBy);
         await this.#layerIndex.persistLayer(layer);
@@ -350,9 +345,7 @@ class ContextTree extends EventEmitter {
     async unlockLayer(nameOrId, lockBy) {
         if (!this.#initialized) { throw new Error('ContextTree not initialized'); }
         if (!lockBy) { throw new Error('Unlocking layer requires a lockBy parameter'); }
-        const layer = looksLikeId(nameOrId)
-            ? this.getLayerById(nameOrId)
-            : this.getLayer(String(nameOrId));
+        const layer = (looksLikeId(nameOrId) ? this.getLayerById(nameOrId) : null) || this.getLayer(String(nameOrId));
         if (!layer) { throw new Error(`Layer not found: ${nameOrId}`); }
         layer.unlock(lockBy);
         await this.#layerIndex.persistLayer(layer);
@@ -616,6 +609,7 @@ class ContextTree extends EventEmitter {
             let child;
             const layerIds = [];
             const createdLayers = [];
+            const createdPaths = [];
 
             const layerNames = normalizedPath.split('/').filter(Boolean);
             for (let index = 0; index < layerNames.length; index++) {
@@ -673,6 +667,7 @@ class ContextTree extends EventEmitter {
                     }
                     child = new TreeNode(layer.id, layer);
                     currentNode.addChild(child);
+                    createdPaths.push(`/${layerNames.slice(0, index + 1).join('/')}`);
                 }
 
                 currentNode = child;
@@ -694,6 +689,10 @@ class ContextTree extends EventEmitter {
                     name: layer.name,
                     type: layer.type,
                 })),
+                // The tree nodes this call added, shallowest first. A document
+                // that carries every layer of one of them is filed there from
+                // now on, without a document write.
+                createdPaths,
             });
 
             return {

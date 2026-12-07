@@ -10,8 +10,42 @@ Use-case:
 - Mount foreign workspace paths into Universe
   - Fan-out queries across multiple workspaces
 
+## Search text of file documents
+
+A file document's full-text row is built from `locationUrls`, the filename and
+the extracted text (`src/schemas/core/File.js`). Every location that is added
+or removed therefore rewrites the row, including the blob-store location
+`stored://<backend>/<aa>/<bb>/<sha256>`, which nobody searches for. A storage
+policy that places a file changes its locations about three times, so placing
+a large folder queues three text rewrites per file (measured 2026-12-07 on
+canvas-server: about 55 opens of search-index data files per placed file).
+Leave content-store keys out of the search text, so that staging and releasing
+a blob costs no rewrite, and keep path locations searchable.
+
 ## Trees and membership
 
+- [ ] Journal every membership change. `migrateDocumentMemberships` and a
+      directory tree `copyPath` file documents without a journal entry, so the
+      transaction log, the workspace manifest and canvas-server's storage
+      policy planner are not told which documents were filed. The planner asks
+      for a full pass on `tree.path.copied` and sees a migration only at its
+      next full pass.
+- [ ] `ContextTree.#normalizePath` runs `decodeURIComponent` on every
+      segment because some callers send encoded paths. A layer name may now
+      hold `%`, so a name such as `50%25 off` is read as `50% off`. Decode at
+      the transport that receives an encoded path and nowhere else.
+- [ ] Folders of a directory tree are found without regard to case: `Photos`
+      and `photos` in one parent are one folder. A case-sensitive disk can hold
+      both, and dragging both in merges them. Decide whether a tree that mirrors
+      such a disk compares exactly.
+- [ ] A tree keeps the folder and layer names it was built with. Folders and
+      layers created while
+      `( ) [ ] { } & ' , # %` and other punctuation were replaced by `_` keep
+      those names (`Album _1999_`), and a path given with the real name now
+      names a new folder beside the old one. In a backends tree this shows as a
+      source folder split in two until its documents are projected again.
+      Renaming such folders to the names their source has needs the source's
+      names, so it belongs to the indexer in canvas-server, not to this engine.
 - [ ] Design context/directory subtree mountpoints:
   - same tree type only;
   - origin-path resolution;

@@ -1,6 +1,7 @@
 'use strict';
 
 // Utils
+import { sanitizeLayerName } from '../../utils/tree-names.js';
 import debugInstance from 'debug';
 const debug = debugInstance('canvas:synapsd:context-tree:layer-index');
 
@@ -34,7 +35,6 @@ class LayerIndex {
      *  - Trim
      *  - Collapse whitespace to single spaces
      *  - Lowercase for comparison only
-     *  - Keep valid chars: UTF-8 letters/numbers + spaces and: . + - _ @
      * @param {string} name - The layer name.
      * @returns {string} - The normalized layer name for comparison.
      */
@@ -45,21 +45,8 @@ class LayerIndex {
             .toLowerCase() || '_';
     }
 
-    /**
-     * Validate layer name format (allow more flexible names but sanitize invalid chars)
-     * @param {string} name - The layer name to validate
-     * @returns {string} - Sanitized layer name
-     */
-    sanitizeLayerName(name) {
-        if (name === '/') { return '/'; }
-        const INVALID = /[^\p{L}\p{N}\p{M} .+_@-]/gu;
-        const sanitized = String(name ?? '').normalize('NFKC')
-            .trim()
-            .replace(/\s+/g, ' ')
-            .replace(INVALID, '_')
-            .replace(/_+/g, '_');
-        return sanitized || '_';
-    }
+    /** The name a layer is stored under (`utils/tree-names.js`). */
+    sanitizeLayerName(name) { return sanitizeLayerName(name); }
 
     async initializeIndex() {
         if (this.#initialized) { return; }

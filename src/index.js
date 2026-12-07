@@ -666,6 +666,17 @@ class SynapsD extends EventEmitter {
     }
 
     /**
+     * Which of `ids` name a stored document, wherever it is filed. `has()`
+     * answers for a selection of trees and features; this is existence only.
+     * @param {number[]} ids
+     * @returns {number[]}
+     */
+    existingIds(ids) {
+        if (!Array.isArray(ids)) { throw new Error('Document ID array must be an array'); }
+        return ids.filter(id => this.documents.has(id));
+    }
+
+    /**
      * Create a DERIVED typed edge between two documents (extractor/agent
      * output). `meta.src` is REQUIRED: the only writer of asserted edges is
      * `#syncDocumentRelations`, deriving them from a row's `data.relations` —

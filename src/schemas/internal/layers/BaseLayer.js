@@ -1,4 +1,5 @@
 
+import { sanitizeLayerName, MAX_TREE_NAME_LENGTH } from '../../../utils/tree-names.js';
 import { ulid } from 'ulid';
 
 class Layer {
@@ -135,17 +136,10 @@ class Layer {
             return '/';
         }
 
-        if (name.length > 64) {
-            throw new Error('Name must be less than 64 characters');
+        if (name.length > MAX_TREE_NAME_LENGTH) {
+            throw new Error(`Name must be at most ${MAX_TREE_NAME_LENGTH} characters`);
         }
-
-        // Allow UTF-8 letters/numbers + spaces and: . + - _ @
-        // Disallow path/control characters (e.g. '/', '\', ':', '*', etc) by replacing them with '_'.
-        const INVALID = /[^\p{L}\p{N}\p{M} .+_@-]/gu;
-
-        let n = String(name).normalize('NFKC').trim().replace(/\s+/g, ' ');
-        n = n.replace(INVALID, '_').replace(/_+/g, '_');
-        return n || '_';
+        return sanitizeLayerName(name);
     }
 
     #sanitizeLabel(label) {
@@ -153,8 +147,8 @@ class Layer {
             throw new Error('Label must be a string');
         }
 
-        if (label.length > 64) {
-            throw new Error('Label must be less than 64 characters');
+        if (label.length > MAX_TREE_NAME_LENGTH) {
+            throw new Error(`Label must be at most ${MAX_TREE_NAME_LENGTH} characters`);
         }
 
         return label; //label.replace(/[^a-zA-Z0-9_-]/g, '_');

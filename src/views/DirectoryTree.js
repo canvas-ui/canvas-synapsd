@@ -1,5 +1,6 @@
 'use strict';
 
+import { sanitizeTreeName } from '../utils/tree-names.js';
 import EventEmitter from 'eventemitter2';
 import { isDeepStrictEqual } from 'node:util';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
@@ -857,16 +858,7 @@ class DirectoryTree extends EventEmitter {
         }
     }
 
-    #sanitizeSegment(value) {
-        const sanitized = String(value ?? '')
-            .normalize('NFKC')
-            .trim()
-            .replace(/[\\/]/g, '_')
-            .replace(/\s+/g, ' ')
-            .replace(/[^\p{L}\p{N}\p{M} .+_@:-]/gu, '_')
-            .replace(/_+/g, '_');
-        return sanitized || '_';
-    }
+    #sanitizeSegment(value) { return sanitizeTreeName(value); }
 
     #normalizeSegmentForCompare(value) {
         return this.#sanitizeSegment(value).toLowerCase();
