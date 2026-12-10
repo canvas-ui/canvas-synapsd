@@ -75,12 +75,14 @@ describe('asserted edge derivation from data.relations', () => {
         expect(db.edges.exists(id, 'references', a)).toBe(true);
     });
 
-    test('dropping relations entirely removes the edges', async () => {
+    test('an update that leaves relations out keeps them; an empty array removes the edges', async () => {
         const a = await db.put(note('a'));
         const id = await db.put(note('src', [{ p: 'references', to: a }]));
 
         await db.put({ id, schema: NOTE, data: { title: 'src', content: 'src' } });
+        expect(db.edges.exists(id, 'references', a)).toBe(true);
 
+        await db.put({ id, schema: NOTE, data: { title: 'src', content: 'src', relations: [] } });
         expect(db.edges.exists(id, 'references', a)).toBe(false);
     });
 

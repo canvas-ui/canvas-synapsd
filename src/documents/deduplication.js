@@ -1,4 +1,5 @@
 import { isAvailableLocation } from '../utils/document-locations.js';
+import { documentRelations, relationKey } from './derivation.js';
 'use strict';
 
 // Merge schema-declared record fields from the stored document into an incoming
@@ -11,8 +12,8 @@ import { isAvailableLocation } from '../utils/document-locations.js';
 // Schema-declared (`static mergeOnDedupe`) rather than hardcoded, so the engine
 // stays schema-agnostic.
 export function mergeDedupePreservedFields(parsed, existing) {
-    const paths = parsed?.constructor?.mergeOnDedupe;
-    if (!Array.isArray(paths) || paths.length === 0 || !existing) { return parsed; }
+    if (!existing) { return parsed; }
+    const paths = parsed?.constructor?.mergeOnDedupe || [];
 
     let changed = false;
     for (const dotted of paths) {
@@ -35,6 +36,15 @@ export function mergeDedupePreservedFields(parsed, existing) {
     if (changed && typeof parsed.deriveLocations === 'function') {
         const derived = parsed.deriveLocations();
         if (derived) { parsed.locations = derived; }
+    }
+
+    // Asserted relations are structural, not content: the same content written
+    // again adds its relations to the stored ones and never retracts any.
+    const stored = documentRelations(existing);
+    if (stored.length && parsed.data && typeof parsed.data === 'object') {
+        const merged = new Map(stored.map((r) => [relationKey(r), r]));
+        for (const r of documentRelations(parsed)) { merged.set(relationKey(r), r); }
+        parsed.data = { ...parsed.data, relations: [...merged.values()] };
     }
 
     return parsed;

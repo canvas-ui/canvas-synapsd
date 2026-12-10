@@ -66,6 +66,35 @@ describe('asserted relations write-through', () => {
         await expect(db.reconcileDerivedRelations([{ from, relations: [] }], { src, previousSources: ['doc'] })).rejects.toThrow();
     });
 
+    test('writing the same content again keeps the stored relations and adds new ones', async () => {
+        const link = { schema: NOTE, data: { title: 'link', content: 'https://example.com' } };
+        const from = await db.put(link);
+        const [copy, other] = await db.putMany([note('copy'), note('other')]);
+        await db.assertRelation(from, 'includes', copy);
+
+        expect(await db.put({ schema: NOTE, data: { title: 'link', content: 'https://example.com' } })).toBe(from);
+        expect((await db.get(from)).data.relations).toEqual([{ p: 'includes', to: copy }]);
+        expect([...db.edges.outgoing(from, 'includes')]).toEqual([copy]);
+
+        await db.put({ schema: NOTE, data: { title: 'link', content: 'https://example.com', relations: [{ p: 'references', to: other }] } });
+        expect((await db.get(from)).data.relations).toEqual([{ p: 'includes', to: copy }, { p: 'references', to: other }]);
+        expect([...db.edges.outgoing(from, 'includes')]).toEqual([copy]);
+    });
+
+    test('an update without data.relations keeps them; an explicit array replaces them', async () => {
+        const from = await db.put(note('subject'));
+        const to = await db.put(note('target'));
+        await db.assertRelation(from, 'references', to);
+
+        await db.put({ id: from, schema: NOTE, data: { title: 'renamed', content: 'renamed' } });
+        expect((await db.get(from)).data).toEqual({ title: 'renamed', content: 'renamed', relations: [{ p: 'references', to }] });
+        expect([...db.edges.outgoing(from, 'references')]).toEqual([to]);
+
+        await db.put({ id: from, schema: NOTE, data: { title: 'renamed', content: 'renamed', relations: [] } });
+        expect((await db.get(from)).data.relations).toEqual([]);
+        expect([...db.edges.outgoing(from, 'references')]).toEqual([]);
+    });
+
     test('assertRelation is a no-op when the relation is already declared', async () => {
         const from = await db.put(note('subject'));
         const to = await db.put(note('target'));

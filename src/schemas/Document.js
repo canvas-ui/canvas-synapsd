@@ -467,8 +467,12 @@ class Document {
         if (typeof data.schema === 'string' && data.schema) { this.schema = data.schema; }
 
         // Update data if provided
+        // Asserted relations are owned by assert/retract, not by content
+        // edits: `data` without a `relations` key keeps the stored ones, and
+        // an explicit array (empty included) replaces them.
         if (data.data) {
-            this.data = data.data;
+            const keepRelations = this.data?.relations !== undefined && typeof data.data === 'object' && !('relations' in data.data);
+            this.data = keepRelations ? { ...data.data, relations: this.data.relations } : data.data;
             dataUpdated = true;
         }
 
