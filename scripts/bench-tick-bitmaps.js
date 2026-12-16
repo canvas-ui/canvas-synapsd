@@ -51,7 +51,7 @@ function createBitmapIndex(path) {
     });
     return {
         db,
-        bitmapIndex: new BitmapIndex(db.createDataset('bitmaps'), new Map()),
+        bitmapIndex: new BitmapIndex(db.createDataset('bitmaps'), new Map(), { segments: db.createDataset('bitmap_segments') }),
     };
 }
 

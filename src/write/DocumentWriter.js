@@ -637,7 +637,7 @@ export default class DocumentWriter {
             // 3. Persist the shrunken pool in the SAME tx as the counter bump so a
             //    crash can't leave a popped id both reused and still in the pool.
             if (pool && popped > 0) {
-                this.#bitmapIndex.saveBitmapSync(pool.key, pool);
+                this.#bitmapIndex.saveBitmapSync(pool.key, pool, ids.slice(0, popped));
             }
 
             return ids;

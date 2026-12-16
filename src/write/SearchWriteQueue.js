@@ -45,6 +45,9 @@ export default class SearchWriteQueue {
     #flushQueued = null;
     #accepting = true;
     #reads = new AsyncLocalStorage();
+    #maintenance = new Map(); // index handle -> successful writes since compaction
+    #maintenanceTimer = null;
+    #lastWrite = 0;
 
     constructor({ getDocument, getLance, vectors, bitmapIndex, writes, delayMs = 250, maxBatch = 500, readWaitMs = 1500, highWater = 2000 }) {
         this.#getDocument = getDocument;
@@ -188,9 +191,59 @@ export default class SearchWriteQueue {
     /** Stop accepting, write out everything pending (shutdown). */
     async close() {
         this.#accepting = false;
+        clearTimeout(this.#maintenanceTimer);
+        this.#maintenanceTimer = null;
+        this.#maintenance.clear();
         await this.flush().catch((e) => debug(`close flush failed: ${e.message}`));
         await this.#lane;
     }
+
+    // One table per idle turn. Lance optimize is indivisible, so keep it
+    // serialized with writes and give queued batches priority before starting.
+    #recordWrite(index, documents) {
+        if (!this.#accepting) { return; }
+        this.#lastWrite = Date.now();
+        const state = this.#maintenance.get(index) ?? { batches: 0, documents: 0, due: 0 };
+        state.batches++;
+        state.documents += documents;
+        this.#maintenance.set(index, state);
+        if (!state.due && (state.batches >= 50 || state.documents >= 500)) {
+            state.due = this.#lastWrite + 60_000;
+            this.#scheduleMaintenance();
+        }
+    }
+
+    #scheduleMaintenance() {
+        if (this.#maintenanceTimer || !this.#accepting) { return; }
+        const next = [...this.#maintenance].find(([, state]) => state.due);
+        if (!next) { return; }
+        const [index, state] = next;
+        this.#maintenanceTimer = setTimeout(() => {
+            this.#run(async () => {
+                if (!this.#accepting || this.pending || this.#maintenance.get(index) !== state) { return; }
+                const now = Date.now();
+                if (now < state.due && now - this.#lastWrite < 5000) { return; }
+                this.#maintenance.delete(index);
+                try {
+                    const stats = await index.optimize();
+                    if (stats === null) { throw new Error('optimize did not complete'); }
+                    await index.ensureVectorIndex?.({ rebuild: false });
+                } catch (error) {
+                    debug(`background compaction failed: ${error.message}`);
+                    // Keep the table eligible for retry after more writes.
+                    state.due = 0;
+                    if (this.#accepting) { this.#maintenance.set(index, state); }
+                }
+            }).finally(() => {
+                this.#maintenanceTimer = null;
+                this.#scheduleMaintenance();
+            });
+        }, 5000);
+        this.#maintenanceTimer.unref?.();
+    }
+
+    // Called on the lane when a table is cleared, optimized or detached.
+    forgetMaintenance(index) { this.#maintenance.delete(index); }
 
     #space(space) {
         if (!this.#vec.has(space)) { this.#vec.set(space, new Map()); }
@@ -241,6 +294,7 @@ export default class SearchWriteQueue {
             for (const [id, entry] of fts) { if (entry.delete) { deletes.push(id); } else { upserts.push(entry.doc); } }
             const res = await lance?.writeBatch({ upserts, deletes });
             if (res?.ok) {
+                this.#recordWrite(lance, fts.size);
                 bitmapOps.push(['tick', lance.presenceKey, res.tick], ['untick', lance.presenceKey, res.untick]);
             } else {
                 deletes.forEach((id) => failed.add(id));
@@ -250,7 +304,7 @@ export default class SearchWriteQueue {
         if (invalidated.size) {
             const ids = [...invalidated];
             try {
-                const keys = await this.#vectors.purgeDocuments(ids);
+                const keys = await this.#vectors.purgeDocuments(ids, vi => this.#recordWrite(vi, ids.length));
                 for (const key of keys) { bitmapOps.push(['untick', key, ids]); }
             } catch (e) {
                 debug(`vector cleanup failed: ${e.message}`);
@@ -272,6 +326,7 @@ export default class SearchWriteQueue {
             if (!upserts.length) { continue; }
             const res = await vi.writeBatch({ upserts, deletes: [] });
             if (!res.ok) { continue; }
+            this.#recordWrite(vi, upserts.length);
             bitmapOps.push(['tick', vi.presenceKey, res.tick], ['untick', vi.presenceKey, res.untick]);
             // Every processed embedding (even 0 chunks — a deliberate skip) is
             // marked seen, or reconcile re-fetches it forever.

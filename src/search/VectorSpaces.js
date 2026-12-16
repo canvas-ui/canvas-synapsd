@@ -146,7 +146,7 @@ export default class VectorSpaces {
 
     // A cold or superseded table can still be searched after a model switch.
     // Membership ledgers are hints and cannot prove that a row is absent.
-    async purgeDocuments(ids) {
+    async purgeDocuments(ids, onWrite) {
         const { tables, error } = await this.listVectorTables();
         if (error) { throw new Error(error); }
         const keys = new Set(await this.#bitmapIndex.listBitmaps('internal/embed'));
@@ -157,6 +157,7 @@ export default class VectorSpaces {
                 if (!vi?.isReady || !(await vi.writeBatch({ deletes: ids })).ok) {
                     throw new Error(`Cannot clean vector table ${table.name}`);
                 }
+                onWrite(vi);
                 keys.add(vi.presenceKey);
                 keys.add(this.seenKey(table.space));
             } else {

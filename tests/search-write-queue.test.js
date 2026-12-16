@@ -8,6 +8,8 @@ import path from 'node:path';
 import Db from '../src/index.js';
 import SearchWriteQueue from '../src/write/SearchWriteQueue.js';
 import LanceIndex from '../src/indexes/lance/index.js';
+import VectorIndex from '../src/indexes/lance/VectorIndex.js';
+import * as lancedb from '@lancedb/lancedb';
 
 const note = (title, content = title) => ({ schema: 'data/schema/note', data: { title, content } });
 // File docs carry their searchable text in metadata.text (see blob-text-fts.test.js).
@@ -288,4 +290,103 @@ describe('write-behind search indexing', () => {
         await db.start();
         expect(ids(await db.search({ query: 'persisted through restart', mode: 'fts', idsOnly: true }))).toContain(id);
     });
+});
+
+describe('background compaction', () => {
+    afterEach(() => jest.useRealTimers());
+
+    function setup() {
+        jest.useFakeTimers();
+        const table = () => ({
+            dim: 1,
+            writeBatch: jest.fn(async () => ({ ok: true, tick: [], untick: [] })),
+            optimize: jest.fn(async () => ({})),
+        });
+        const fts = table();
+        const vi = { ...table(), ensureVectorIndex: jest.fn() };
+        const queue = new SearchWriteQueue({
+            getDocument: () => ({}), getLance: () => fts,
+            vectors: { get: async () => vi, seenKey: () => 'internal/embed/seen/text' },
+            writes: { withWriteLock: fn => fn() }, bitmapIndex: { tick: async () => {} },
+            delayMs: 10000,
+        });
+        const docs = Array.from({ length: 500 }, (_, i) => ({ id: i + 1 }));
+        return { queue, vi, fts, docs };
+    }
+
+    test('coalesces successful writes, maintains one table per turn and preserves ANN', async () => {
+        const { queue, vi, fts, docs } = setup();
+        queue.upsertText(docs);
+        await queue.flush();
+        for (const { id } of docs) { await queue.storeEmbeddings('text', id, 'note', null, [{ vector: [1] }]); }
+        await queue.flush();
+        expect(fts.optimize).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(fts.optimize).toHaveBeenCalledTimes(1);
+        expect(vi.optimize).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(vi.optimize).toHaveBeenCalledTimes(1);
+        expect(vi.ensureVectorIndex).toHaveBeenCalledWith({ rebuild: false });
+        await queue.close();
+    });
+
+    test('defers to pending writes, retries failure after new writes and cancels on close', async () => {
+        const { queue, fts, docs } = setup();
+        fts.optimize.mockRejectedValueOnce(Error('busy'));
+        queue.upsertText(docs);
+        await queue.flush();
+        queue.upsertText([docs[0]]);
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(fts.optimize).not.toHaveBeenCalled();
+        await queue.flush();
+        await jest.advanceTimersByTimeAsync(15000);
+        expect(fts.optimize).toHaveBeenCalledTimes(1);
+        queue.upsertText([docs[0]]);
+        await queue.flush();
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(fts.optimize).toHaveBeenCalledTimes(2);
+        queue.upsertText(docs);
+        await queue.close();
+        await jest.advanceTimersByTimeAsync(60000);
+        expect(fts.optimize).toHaveBeenCalledTimes(2);
+    });
+
+    test('a detached index and failed batches do not trigger compaction', async () => {
+        const { queue, fts, docs } = setup();
+        queue.upsertText(docs);
+        await queue.flush();
+        queue.forgetMaintenance(fts);
+        fts.writeBatch.mockResolvedValue({ ok: false });
+        queue.upsertText(docs);
+        await queue.flush();
+        await jest.advanceTimersByTimeAsync(10000);
+        expect(fts.optimize).not.toHaveBeenCalled();
+        await queue.close();
+    });
+});
+
+test('background optimization incorporates new rows without replacing an existing cosine index', async () => {
+    const rootPath = await fs.mkdtemp(path.join(os.tmpdir(), 'syn-ann-'));
+    try {
+        const vi = new VectorIndex({ rootPath, dim: 16 });
+        await vi.initialize();
+        const append = async (start, count) => {
+            const upserts = Array.from({ length: count }, (_, i) => ({
+                docId: start + i,
+                chunks: [{ chunkId: 0, vector: Array.from({ length: 16 }, (_, j) => Math.sin((start + i) * (j + 1))) }],
+            }));
+            expect((await vi.writeBatch({ upserts })).ok).toBe(true);
+            expect(await vi.optimize()).not.toBeNull();
+        };
+        await append(1, 512);
+        await vi.ensureVectorIndex({ rebuild: false });
+        await append(513, 64);
+        const table = await (await lancedb.connect(rootPath)).openTable('vec_text');
+        const version = await table.version();
+        await vi.ensureVectorIndex({ rebuild: false });
+        await table.checkoutLatest();
+        expect(await table.version()).toBe(version);
+        const [index] = await table.listIndices();
+        expect(index.numIndexedRows).toBe(576);
+    } finally { await fs.rm(rootPath, { recursive: true, force: true }); }
 });

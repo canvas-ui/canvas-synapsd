@@ -374,6 +374,12 @@ async function onFrame(frameBytes) {
 
 If you drop L3 and recompute it from L1, the index has to come back identical; anything else means some state has no source. L0 is out of band, synapsd only keeps pointers and checksums to the bytes.
 
+### Bitmap persistence and search maintenance
+
+Small bitmaps and single Roaring containers live inline in LMDB's `bitmaps` dataset. Larger values store a directory of occupied high 16-bit words there and one portable Roaring value per `[key, highWord]` in `bitmap_segments`. Each segment covers 65,536 consecutive document IDs. Directory changes and segment writes commit together. Point updates only rewrite touched containers. Cold reads reconstruct the full native bitmap in memory. Back up both datasets together and use the same storage format on restore.
+
+Synapsd schedules search maintenance separately for each active Lance table after 50 successful batches or 500 document operations. It checks every five seconds for a quiet period. After one minute of deferral it can start between batches even during ongoing ingest. Pending writes take priority. One table runs at a time on the search write queue, outside the document write lock. Once started, Lance optimization can delay later search writes. Automatic runs create a missing ANN index when eligible and preserve existing indexes. Explicit `optimizeVectors()` requests a rebuild. The scheduling counters are in memory and reset on shutdown.
+
 Every read is two pure stages, and both are public:
 
 ```

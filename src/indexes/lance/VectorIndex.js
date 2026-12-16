@@ -330,7 +330,7 @@ export default class VectorIndex {
      * to help. Below the threshold LanceDB brute-forces, which is faster and
      * avoids "not enough rows to train" errors. Best-effort.
      */
-    async ensureVectorIndex() {
+    async ensureVectorIndex({ rebuild = true } = {}) {
         if (!this.#table) { return; }
         // Space configured for exact scans (cross-modal retrieval + distance
         // floors need true distances; quantized ANN returns inflated ones). Drop
@@ -347,6 +347,12 @@ export default class VectorIndex {
             return;
         }
         try {
+            // optimize() incorporates new fragments into an existing index.
+            // Reserve full replacement for explicit maintenance.
+            if (!rebuild) {
+                const indices = await this.#table.listIndices();
+                if (indices.some(idx => idx.columns?.includes('vector'))) { return; }
+            }
             const count = await this.#table.countRows();
             if (count < 256) { return; }
             // The metric MUST match the query path, which forces cosine for the
@@ -354,7 +360,7 @@ export default class VectorIndex {
             // with an L2 index the floor compares against squared-L2 (~2−2·cos on
             // normalized vectors, so ~1.9+ for typical matches) and silently
             // excludes every hit.
-            await this.#table.createIndex('vector', { config: lancedb.Index.hnswSq({ distanceType: 'cosine' }), replace: true });
+            await this.#table.createIndex('vector', { config: lancedb.Index.hnswSq({ distanceType: 'cosine' }), replace: rebuild });
             debug(`ensureVectorIndex: built HNSW index over ${count} rows`);
         } catch (e) {
             if (!e.message?.includes('already exists')) { debug(`ensureVectorIndex: ${e.message}`); }

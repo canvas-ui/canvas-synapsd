@@ -197,6 +197,7 @@ class SynapsD extends EventEmitter {
         this.bitmapIndex = new BitmapIndex(
             this.#bitmapStore,
             this.#bitmapCache,
+            { segments: this.#db.createDataset('bitmap_segments') },
         );
 
         /**
@@ -412,7 +413,7 @@ class SynapsD extends EventEmitter {
             await this.#db.transaction(async () => {
                 for (const key of [...this.#bitmapStore.getKeys()]) {
                     if (typeof key === 'string' && (key.startsWith('internal/lance/') || key.startsWith('internal/embed/'))) {
-                        await this.#bitmapStore.remove(key);
+                        await this.bitmapIndex.deleteBitmap(key);
                     }
                 }
             });
@@ -932,7 +933,11 @@ class SynapsD extends EventEmitter {
     // Compaction runs on the search lane, never under the write lock: it can
     // take seconds and has no business blocking document writes.
     async optimizeLance() {
-        return this.#searchQueue.exclusive(() => this.#lanceIndex.optimize());
+        return this.#searchQueue.exclusive(async () => {
+            const result = await this.#lanceIndex.optimize();
+            if (result) { this.#searchQueue.forgetMaintenance(this.#lanceIndex); }
+            return result;
+        });
     }
 
     /**
@@ -942,7 +947,13 @@ class SynapsD extends EventEmitter {
      * space — safe to call after a bulk import/re-embed. Returns { <space>: stats }.
      */
     async optimizeVectors(space = null) {
-        return this.#searchQueue.exclusive(() => this.#vectors.optimizeVectors(space));
+        return this.#searchQueue.exclusive(async () => {
+            const result = await this.#vectors.optimizeVectors(space);
+            for (const name of Object.keys(result)) {
+                if (!result[name]?.error) { this.#searchQueue.forgetMaintenance(await this.#vectors.get(name)); }
+            }
+            return result;
+        });
     }
 
     /**
@@ -995,7 +1006,9 @@ class SynapsD extends EventEmitter {
     async clearSpace(space = 'text') {
         // Lane first, then the lock — the only safe order (see SearchWriteQueue).
         return this.#searchQueue.exclusive(() => this.#writes.withWriteLock(async () => {
-            return this.#vectors.clearSpace(space);
+            const cleared = await this.#vectors.clearSpace(space);
+            if (cleared) { this.#searchQueue.forgetMaintenance(await this.#vectors.get(space)); }
+            return cleared;
         }));
     }
 
@@ -1015,7 +1028,12 @@ class SynapsD extends EventEmitter {
     async setVectorSpaces(spaces = {}) {
         // Lane first, then the lock — the only safe order (see SearchWriteQueue).
         return this.#searchQueue.exclusive(() => this.#writes.withWriteLock(async () => {
-            return this.#vectors.setVectorSpaces(spaces);
+            const previous = [...this.#vectors.openedIndexes()];
+            const result = await this.#vectors.setVectorSpaces(spaces);
+            if (result.applied) {
+                for (const index of previous) { this.#searchQueue.forgetMaintenance(index); }
+            }
+            return result;
         }));
     }
 

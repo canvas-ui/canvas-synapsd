@@ -10,15 +10,18 @@ const require = createRequire(import.meta.url);
 // const { RoaringBitmap32 } = require('roaring/RoaringBitmap32'); // Old
 const Roaring = require('roaring'); // New
 const { RoaringBitmap32 } = Roaring; // New
+import BitmapStorage from './lib/BitmapStorage.js';
 import Bitmap from './lib/Bitmap.js';
 import BitmapCollection from './lib/BitmapCollection.js';
 import { normalizeBitmapKey, validateBitmapKey, isValidBitmapKey } from './lib/keys.js';
 
 class BitmapIndex {
+    #storage;
 
     constructor(dataset, cache = new Map(), options = {}) {
         if (!dataset) { throw new Error('Backing store dataset required'); }
         this.dataset = dataset;
+        this.#storage = new BitmapStorage(dataset, options.segments);
         this.cache = cache;
 
         // Set range and tag options (used when creating new Bitmaps)
@@ -165,29 +168,8 @@ class BitmapIndex {
             return this.cache.get(key);
         }
 
-        // Then try to load from store
-        if (this.hasBitmap(key)) {
-            const bitmap = this.#loadBitmapSync(key);
-            if (bitmap) {
-                return bitmap;
-            }
-            debug(`Failed to load bitmap "${key}" from store`);
-        } else {
-            debug(`Bitmap at key "${key}" not found in the persistent store`);
-        }
-
-        // If we get here, the bitmap doesn't exist or couldn't be loaded
-        if (!autoCreateBitmap) { return null; }
-
-        // Create a new bitmap
-        debug(`Creating new bitmap for key "${key}"`);
-        const bitmap = await this.createBitmap(key);
-        if (!bitmap) {
-            throw new Error(`Unable to create bitmap with key ID "${key}"`);
-        }
-
-        debug(`Created bitmap type: ${bitmap.constructor.name}`);
-        return bitmap;
+        if (this.hasBitmap(key)) { return this.#loadBitmapSync(key); }
+        return autoCreateBitmap ? this.createBitmap(key) : null;
     }
 
     async renameBitmap(oldKey, newKey) {
@@ -214,6 +196,7 @@ class BitmapIndex {
         try {
             this.#saveBitmapSync(newKey, bitmap);
             await this.deleteBitmap(oldKey);
+            bitmap.key = newKey;
         } catch (error) {
             debug(`Error renaming bitmap "${oldKey}" to "${newKey}"`, error);
             throw new Error(`Failed to rename bitmap "${oldKey}" to "${newKey}": ${error.message}`);
@@ -247,10 +230,12 @@ class BitmapIndex {
             throw new Error(`Bitmap "${key}" is a protected dataset bitmap; use deleteDataset() to remove it`);
         }
         debug(`Deleting bitmap "${key}"`);
+        const cached = this.cache.get(key);
         this.cache.delete(key);
         try {
-            await this.dataset.remove(key);
+            await this.#storage.remove(key);
         } catch (error) {
+            if (cached) { this.#restoreEntry(key, cached); }
             debug(`Error deleting bitmap "${key}"`, error);
             throw new Error(`Failed to delete bitmap "${key}": ${error.message}`);
         }
@@ -318,8 +303,9 @@ class BitmapIndex {
             return bitmap;
         }
 
+        const size = bitmap.size;
         bitmap.addMany(validIds);
-        this.#saveBitmapSync(key, bitmap);
+        if (bitmap.size !== size) { this.#saveBitmapSync(key, bitmap, validIds); }
         return bitmap;
     }
 
@@ -377,7 +363,7 @@ class BitmapIndex {
             }
             return null;
         } else if (bitmap.size !== originalSize) {
-            this.#saveBitmapSync(key, bitmap);
+            this.#saveBitmapSync(key, bitmap, validIds);
             return bitmap;
         }
         // No change: skip re-serialize+write of the full slice bitmap.
@@ -414,8 +400,9 @@ class BitmapIndex {
         for (const key of keysArray) {
             BitmapIndex.validateKey(key);
             const bitmap = await this.getBitmap(key, true);
+            const size = bitmap.size;
             bitmap.addMany(validIds);
-            this.#saveBitmapSync(key, bitmap);
+            if (bitmap.size !== size) { this.#saveBitmapSync(key, bitmap, validIds); }
             affectedKeys.push(key);
         }
 
@@ -468,7 +455,7 @@ class BitmapIndex {
                 }
                 // If it was already empty (originalSize === 0), and still is, no change, not affected by this logic block.
             } else if (bitmap.size !== originalSize) { // Not empty, but size changed
-                this.#saveBitmapSync(key, bitmap);
+                this.#saveBitmapSync(key, bitmap, validIds);
                 affectedKeys.push(key);
             }
             // If not empty and size didn't change, or was empty and stayed empty, it's not considered affected by unticking.
@@ -494,8 +481,6 @@ class BitmapIndex {
         }
 
         const affectedKeys = [];
-        const bitmapsToSave = []; // Collect bitmaps to save in batch if possible
-
         for (const targetKey of targetKeys) {
             BitmapIndex.validateKey(targetKey);
             // Merging the source into itself is a no-op; skip to stay symmetric
@@ -509,20 +494,9 @@ class BitmapIndex {
 
             // Only save and mark as affected if there was a change
             if (targetBitmap.size !== originalSize) {
-                bitmapsToSave.push(targetBitmap); // Assuming Bitmap instance holds its key internally or we pair it later
+                this.#saveBitmapSync(targetBitmap.key, targetBitmap, sourceBitmap);
                 affectedKeys.push(targetKey);
             }
-        }
-
-        // Perform batch save (or individual saves if batching isn't implemented in store)
-        // Assuming #saveBitmapSync handles individual saves for now.
-        for (const bitmap of bitmapsToSave) {
-            // Need the key associated with the bitmap instance for saving
-            this.#saveBitmapSync(bitmap.key, bitmap);
-        }
-
-        if (affectedKeys.length) {
-            return affectedKeys;
         }
         return affectedKeys;
     }
@@ -563,7 +537,7 @@ class BitmapIndex {
                     debug(`Target bitmap "${targetKey}" is now empty after subtraction, deleting.`);
                     await this.deleteBitmap(targetKey);
                 } else {
-                    this.#saveBitmapSync(targetBitmap.key, targetBitmap);
+                    this.#saveBitmapSync(targetBitmap.key, targetBitmap, sourceBitmap);
                 }
                 affectedKeys.push(targetKey);
             }
@@ -778,8 +752,8 @@ class BitmapIndex {
     // Public synchronous save. Lets callers persist a mutated in-memory bitmap
     // inside an LMDB transactionSync (e.g. the doc-ID free-pool allocator, which
     // must pop the pool and bump the id counter atomically in one tx).
-    saveBitmapSync(key, bitmap) {
-        return this.#saveBitmapSync(key, bitmap);
+    saveBitmapSync(key, bitmap, changed) {
+        return this.#saveBitmapSync(key, bitmap, changed);
     }
 
     // After an aborted storage transaction, restore cached objects in place:
@@ -789,18 +763,22 @@ class BitmapIndex {
         // An in-transaction untick can delete an empty bitmap from the cache.
         // Restore those objects too: readers may still hold their references.
         for (const [key, bitmap] of [...this.cache, ...previousEntries]) {
-            const stored = this.dataset.get(key);
-            bitmap.clear();
-            if (stored) {
-                bitmap.orInPlace(RoaringBitmap32.deserialize(stored, true));
-                this.cache.set(key, bitmap);
-            } else {
-                this.cache.delete(key);
-            }
+            this.#restoreEntry(key, bitmap);
         }
     }
 
-    #saveBitmapSync(key, bitmap) {
+    #restoreEntry(key, bitmap) {
+        this.cache.delete(key);
+        const stored = this.#storage.read(key);
+        bitmap.clear();
+        if (stored) {
+            bitmap.key = key;
+            bitmap.orInPlace(stored);
+            this.cache.set(key, bitmap);
+        }
+    }
+
+    #saveBitmapSync(key, bitmap, changed) {
         debug('Storing bitmap to persistent store', key);
         if (!key) { throw new Error('Key is required'); }
         if (!bitmap) { throw new Error('Bitmap is required'); }
@@ -811,50 +789,22 @@ class BitmapIndex {
                 throw new Error('Bitmap must be an instance of Bitmap');
             }
 
+            this.#storage.write(key, bitmap, changed);
             this.cache.set(key, bitmap);
-
-            const serializedBitmap = bitmap.serialize(true);
-            this.dataset.putSync(key, serializedBitmap);
             debug(`Bitmap "${key}" saved successfully with ${bitmap.size} elements`);
         } catch (error) {
+            if (this.cache.get(key) === bitmap) { this.#restoreEntry(key, bitmap); }
             debug(`Error saving bitmap "${key}"`, error);
             throw new Error(`Failed to save bitmap "${key}": ${error.message}`);
         }
     }
 
-    #loadBitmapSync(key) { // LMDB get() is sync
-        debug(`Loading bitmap with key ID "${key}" from persistent store`);
-
-        try {
-            const bitmapData = this.dataset.get(key);
-            if (!bitmapData) {
-                throw new Error(`Bitmap with key ID "${key}" not found in the persistent store`);
-            }
-
-            // First deserialize into a RoaringBitmap32
-            const roaring = RoaringBitmap32.deserialize(bitmapData, true);
-            debug(`Deserialized bitmap data type: ${roaring.constructor.name}`);
-
-            // Create a fresh Bitmap instance
-            const bitmap = new Bitmap(roaring, {
-                key: key,
-                rangeMin: this.rangeMin,
-                rangeMax: this.rangeMax,
-            });
-
-            // Verify that the bitmap has the required methods
-            debug(`New bitmap instance type: ${bitmap.constructor.name}, has addMany: ${typeof bitmap.addMany === 'function'}`);
-
-            // Cache the bitmap for future use
-            this.cache.set(key, bitmap);
-            debug(`Bitmap "${key}" loaded successfully with ${bitmap.size} elements`);
-
-            return bitmap;
-        } catch (error) {
-            debug(`Error loading bitmap "${key}"`, error);
-            // Don't throw here, just return null to allow fallback to creation
-            return null;
-        }
+    #loadBitmapSync(key) {
+        const data = this.#storage.read(key);
+        if (!data) { throw new Error(`Missing bitmap "${key}"`); }
+        const bitmap = new Bitmap(data, { key, rangeMin: this.rangeMin, rangeMax: this.rangeMax });
+        this.cache.set(key, bitmap);
+        return bitmap;
     }
 
 
