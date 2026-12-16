@@ -21,7 +21,6 @@ describe('reindexCrudTimelines', () => {
         const LanceIndex = (await import('../src/indexes/lance/index.js')).default;
         LanceIndex.prototype.initialize = async function () {};
         LanceIndex.prototype.backfill = async function () {};
-        LanceIndex.prototype.addMany = async function () {};
         db = new SynapsD({ path: dbPath, backupOnOpen: false, backupOnClose: false });
         await db.start();
     });

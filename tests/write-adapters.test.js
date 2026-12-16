@@ -47,12 +47,13 @@ describe('write adapters and external cleanup boundaries', () => {
 
     test.each(['single', 'batch'])('%s external cleanup failure never recycles a deleted ID', async mode => {
         const id = await db.put(note('cleanup'));
-        const method = mode === 'single' ? 'delete' : 'deleteMany';
+        const method = 'writeBatch';
         const original = LanceIndex.prototype[method];
         LanceIndex.prototype[method] = async () => { throw new Error('external cleanup failure'); };
         try {
             if (mode === 'single') { expect(await db.delete(id)).toBe(true); }
             else { expect((await db.deleteMany([id])).successful).toEqual([{ index: 0, id }]); }
+            await expect(db.flushSearchIndex()).rejects.toThrow('external cleanup failure');
         } finally { LanceIndex.prototype[method] = original; }
         expect(db.documents.get(id)).toBeUndefined();
         expect(db.allDocumentsBitmap.has(id)).toBe(false);

@@ -22,7 +22,7 @@ const ids = (hits) => [...(hits?.data ?? hits)];
 
 // ── Unit: queue semantics against fake stores ──────────────────────────────
 
-function fakes({ ftsOk = true, readWaitMs, highWater = 0 } = {}) {
+function fakes({ purgeOk = true, ftsOk = true, readWaitMs, highWater = 0 } = {}) {
     const calls = [];
     const lockLog = [];
     let locked = false;
@@ -34,11 +34,15 @@ function fakes({ ftsOk = true, readWaitMs, highWater = 0 } = {}) {
         },
     };
     const vectors = {
-        openedNames: () => ['text'],
+        async purgeDocuments(ids) {
+            if (!purgeOk) { throw new Error('vector table offline'); }
+            calls.push({ table: 'vec', upserts: [], deletes: ids });
+            return ['internal/embed/vectors/text', 'internal/embed/seen/text'];
+        },
         seenKey: (space) => `internal/embed/seen/${space}`,
         async get() {
             return {
-                presenceKey: 'internal/embed/vectors/text',
+                dim: 1, presenceKey: 'internal/embed/vectors/text',
                 async writeBatch({ upserts, deletes }) {
                     calls.push({ table: 'vec', upserts: upserts.map((u) => u.docId), deletes });
                     return { ok: true, tick: upserts.map((u) => u.docId), untick: deletes };
@@ -53,7 +57,7 @@ function fakes({ ftsOk = true, readWaitMs, highWater = 0 } = {}) {
     const writes = {
         async withWriteLock(fn) { locked = true; try { return await fn(); } finally { locked = false; } },
     };
-    const queue = new SearchWriteQueue({ getLance: () => lance, vectors, bitmapIndex, writes, delayMs: 10_000, highWater, ...(readWaitMs ? { readWaitMs } : {}) });
+    const queue = new SearchWriteQueue({ getDocument: () => ({}), getLance: () => lance, vectors, bitmapIndex, writes, delayMs: 10_000, highWater, ...(readWaitMs ? { readWaitMs } : {}) });
     return { queue, calls, lockLog };
 }
 
@@ -88,6 +92,13 @@ describe('SearchWriteQueue', () => {
         expect(calls).toHaveLength(0); // accepted, not yet written
         await queue.flush();
         expect(calls).toEqual([{ table: 'vec', upserts: [11], deletes: [] }]);
+    });
+
+    test('a vector cleanup failure blocks free-pool admission', async () => {
+        const { queue } = fakes({ purgeOk: false });
+        const gone = queue.deleteDocs([7]);
+        await queue.flush();
+        expect(await gone).toBe(false);
     });
 
     test('a failed Lance delete reports the ids as not clean (no recycling)', async () => {

@@ -1,3 +1,5 @@
+import roaring from 'roaring';
+import { bitmapBatches } from '../indexes/bitmaps/pages.js';
 import debugInstance from 'debug';
 import { parseInitializeDocument, safeParseDocuments } from '../utils/document.js';
 import { normalizeBitmapKeys } from '../indexes/bitmaps/lib/keys.js';
@@ -118,7 +120,7 @@ export default class Maintenance {
 
         if (edges || bitmaps) {
             const ids = await this.allDocumentIds();
-            stats.documents = ids.length;
+            stats.documents = ids.size;
             stats.edges = await this.replayDerivedPlane(ids);
             if (onProgress) { onProgress({ ...stats }); }
         }
@@ -141,17 +143,11 @@ export default class Maintenance {
             if (await this.#getTimeline().deleteTimeline(name)) { removedTimelines++; }
         }
 
-        // 2. Collect every document id.
-        const ids = [];
-        for await (const { key } of this.#documents.getRange()) {
-            const id = Number(key);
-            if (Number.isInteger(id) && id > 0) { ids.push(id); }
-        }
+        const candidates = await this.allDocumentIds();
 
-        // 3. Re-derive crud:created/updated in id batches, buffered per batch.
+        // Re-derive crud:created/updated in id batches, buffered per batch.
         const counts = { scanned: 0, created: 0, updated: 0, removedTimelines };
-        for (let i = 0; i < ids.length; i += batchSize) {
-            const slice = ids.slice(i, i + batchSize);
+        for (const slice of bitmapBatches(candidates, batchSize)) {
             const docs = safeParseDocuments(await this.#documents.getMany(slice));
 
             await this.#writes.withDeferredMembership(async () => {
@@ -168,7 +164,7 @@ export default class Maintenance {
                 }
             });
 
-            if (onProgress) { onProgress({ ...counts, total: ids.length }); }
+            if (onProgress) { onProgress({ ...counts, total: candidates.size }); }
         }
 
         debug(`reindexCrudTimelines: scanned ${counts.scanned}, created ${counts.created}, updated ${counts.updated}`);
@@ -200,16 +196,14 @@ export default class Maintenance {
         // Candidates from the schema bitmaps (a schema id ticks its ancestors,
         // so 'data/schema/message' covers email too) — never a full-store scan
         // for a few thousand mails in a multi-million-row workspace.
-        const candidates = new Set();
+        const candidates = new roaring.RoaringBitmap32();
         for (const prefix of schemas) {
             const bitmap = await this.#bitmapIndex.getBitmap(prefix, false);
-            if (bitmap) { for (const id of bitmap.toArray()) { candidates.add(id); } }
+            if (bitmap) { candidates.orInPlace(bitmap); }
         }
-        const ids = [...candidates].sort((a, b) => a - b);
-
         const counts = { scanned: 0, matched: 0, updated: 0 };
-        for (let i = 0; i < ids.length; i += batchSize) {
-            const rows = (await this.#documents.getMany(ids.slice(i, i + batchSize))).filter(Boolean);
+        for (const ids of bitmapBatches(candidates, batchSize)) {
+            const rows = (await this.#documents.getMany(ids)).filter(Boolean);
             const changed = [];
             for (const row of rows) {
                 counts.scanned++;
@@ -235,7 +229,7 @@ export default class Maintenance {
                     }
                 });
             }
-            if (onProgress) { onProgress({ ...counts, total: ids.length }); }
+            if (onProgress) { onProgress({ ...counts, total: candidates.size }); }
         }
 
         debug(`rederiveSchemaTimelines(${schemas.join(',')}): scanned ${counts.scanned}, matched ${counts.matched}, updated ${counts.updated}`);
@@ -260,18 +254,12 @@ export default class Maintenance {
             try { await this.#bitmapIndex.deleteBitmap(key); dropped++; } catch (_) { /* ignore */ }
         }
 
-        // 2. Collect every document id.
-        const ids = [];
-        for await (const { key } of this.#documents.getRange()) {
-            const id = Number(key);
-            if (Number.isInteger(id) && id > 0) { ids.push(id); }
-        }
+        const candidates = await this.allDocumentIds();
 
-        // 3. Re-tick mime keys in id batches, buffered per batch.
-        const counts = { scanned: 0, ticked: 0, dropped, total: ids.length };
+        // Re-tick mime keys in id batches, buffered per batch.
+        const counts = { scanned: 0, ticked: 0, dropped, total: candidates.size };
         const touchedKeys = new Set();
-        for (let i = 0; i < ids.length; i += batchSize) {
-            const slice = ids.slice(i, i + batchSize);
+        for (const slice of bitmapBatches(candidates, batchSize)) {
             const docs = safeParseDocuments(await this.#documents.getMany(slice));
 
             await this.#writes.withDeferredMembership(async () => {
@@ -321,17 +309,8 @@ export default class Maintenance {
         const startStats = await this.#getLance().stats().catch(() => ({ indexedDocs: 0 }));
         const alreadyIndexed = startStats.indexedDocs || 0;
 
-        // Loop bounded batches until coverage stops growing (backfill skips indexed
-        // docs and processes up to `batchSize` new ones per call).
-        let prevIndexed = alreadyIndexed;
-        for (;;) {
-            await this.#getLance().backfill(this.#bitmapIndex, this.#documents, parseInitializeDocument, batchSize);
-            const stats = await this.#getLance().stats().catch(() => ({ indexedDocs: prevIndexed }));
-            const nowIndexed = stats.indexedDocs || 0;
-            if (onProgress) { onProgress({ indexed: nowIndexed, totalDocs }); }
-            if (nowIndexed <= prevIndexed) { break; } // no progress → done (or stuck)
-            prevIndexed = nowIndexed;
-        }
+        await this.#getLance().backfill(this.#getAllBitmap(), this.#documents, parseInitializeDocument, batchSize, { all: true, onProgress });
+        const prevIndexed = (await this.#getLance().stats()).indexedDocs || 0;
 
         try { await this.#getLance().optimize(); } catch (e) { debug(`reindexSearchIndex: optimize failed: ${e.message}`); }
 
@@ -362,34 +341,6 @@ export default class Maintenance {
         return { space, unembedded, totalEmbeddable, embeddableSchemas };
     }
 
-    /**
-     * One-time idempotent migration: lift legacy flat tree data into the new
-     * per-tree PrefixedStore layout.
-     *
-     * Old format (single global ContextTree, data in raw #internalStore):
-     *   layer/<ULID>          → layer records
-     *   tree                  → serialised tree structure
-     *   context/<layerName>   → context bitmaps (in bitmapIndex)
-     *
-     * New format (per-tree PrefixedStore keyed by treeId):
-     *   tree/<treeId>/meta              → tree metadata
-     *   tree/<treeId>/layer/<ULID>      → layer records
-     *   tree/<treeId>/tree              → serialised tree structure
-     *   context/<treeId>/<layerULID>    → context bitmaps
-     *
-     * The migration is skipped when the tree registry is already populated
-     * (i.e. at least one tree/<id>/meta key exists) so it is safe to run on
-     * every startup.
-     */
-    /**
-     * One-time idempotent migration: rename legacy bitmap keys to new format.
-     *
-     * Context bitmaps: context/<name>  →  context/layer/<ulid>
-     *   Old code keyed context bitmaps by layer name; new code keys by layer ULID.
-     *
-     * Feature bitmaps: feature/<prefix>/...  →  <prefix>/...
-     *   Reverts the short-lived feature/ prefix; features are stored directly in bitmapIndex.
-     */
     async documentStoreIsEmpty() {
         for await (const _ of this.#documents.getKeys({ limit: 1 })) { return false; }
         return true;
@@ -401,31 +352,13 @@ export default class Maintenance {
     async backfillAllDocumentsBitmap() {
         const bitmap = this.#getAllBitmap();
         if (!bitmap || !bitmap.isEmpty) { return; }
-        const ids = [];
-        for await (const { key } of this.#documents.getRange()) {
-            const id = Number(key);
-            if (Number.isInteger(id) && id > 0) { ids.push(id); }
-        }
-        if (ids.length > 0) {
-            await this.#bitmapIndex.tick(bitmap.key, ids);
-            debug(`Backfilled internal/docs/all with ${ids.length} live document id(s)`);
+        const ids = await this.allDocumentIds();
+        if (ids.size) {
+            bitmap.orInPlace(ids);
+            this.#bitmapIndex.saveBitmapSync(bitmap.key, bitmap);
         }
     }
 
-    /**
-     * One-time rebuild of the crud:* lifecycle timelines from the document store.
-     *
-     * The crud timelines moved from interval/ms (dual-BSI) to point-event/second
-     * (single-BSI ts) storage. Memberships written under the old scheme live in
-     * tiers the new code never reads, so they're orphaned. This deletes the stale
-     * crud bitmaps and re-derives crud:created (createdAt) + crud:updated
-     * (updatedAt) for every stored document, writing them into the new tiers.
-     *
-     * Idempotent (delete + rebuild from the doc store). crud:deleted is NOT
-     * rebuilt — those documents are gone — so past deletion history is dropped.
-     *
-     * @returns {Promise<{ scanned, created, updated, removedTimelines }>}
-     */
     /**
      * Recompute the L3 structures derivable from rows: kind/mime/facet bitmaps,
      * location-derived device+backend features, asserted feature membership, and
@@ -454,10 +387,10 @@ export default class Maintenance {
     }
 
     async allDocumentIds() {
-        const ids = [];
-        for await (const { key } of this.#documents.getRange()) {
+        const ids = new roaring.RoaringBitmap32();
+        for await (const key of this.#documents.getKeys()) {
             const id = Number(key);
-            if (Number.isInteger(id) && id > 0) { ids.push(id); }
+            if (Number.isInteger(id) && id > 0) { ids.add(id); }
         }
         return ids;
     }

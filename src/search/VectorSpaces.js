@@ -1,5 +1,6 @@
 'use strict';
 
+import { bitmapPage } from '../indexes/bitmaps/pages.js';
 import path from 'node:path';
 import debugInstance from 'debug';
 import * as lancedb from '@lancedb/lancedb';
@@ -30,7 +31,16 @@ function vectorModelSlug(model) {
 function vectorPresenceKey(space, model) { return `${VECTOR_PRESENCE_PREFIX}/${space}/${vectorModelSlug(model)}`; }
 function vectorSeenKey(space, model) { return `${VECTOR_SEEN_PREFIX}/${space}/${vectorModelSlug(model)}`; }
 
-// Baseline models — the ones every pre-config workspace is running.
+// Cosine distances are specific to the joint text/image encoder.
+const IMAGE_CEILINGS = new Map([
+    ['xenova/clip-vit-base-patch32', 0.74],
+    ['xenova/siglip-base-patch16-224', 0.945],
+]);
+
+function imageCeiling(spaces) {
+    return IMAGE_CEILINGS.get(spaces?.image?.model?.toLowerCase()) ?? 0.945;
+}
+
 const BASELINE_TEXT_MODEL = 'bge-small-en-v1.5';
 const BASELINE_IMAGE_MODEL = 'Xenova/siglip-base-patch16-224';
 
@@ -73,6 +83,7 @@ function parseVectorTableName(name) {
 // Owns configured vector spaces, opened table handles, and embedding ledgers.
 export default class VectorSpaces {
     #rootPath;
+    #explicitCeiling;
     #bitmapIndex;
     #config;
     #vectorIndex;
@@ -91,6 +102,7 @@ export default class VectorSpaces {
         // vectors arrive via storeDocumentEmbeddings (the embedd service / any app),
         // and query embedding is an injected `embedQuery(text, space)` callback.
         const sem = semantic || {};
+        this.#explicitCeiling = sem.imageMaxDistance !== undefined;
         this.#config = {
             enabled: sem.enabled !== false,
             dim: sem.dim || 384,
@@ -105,15 +117,7 @@ export default class VectorSpaces {
             // defaults describe the baseline models so a workspace running without
             // embedd still reads and writes the same ledgers.
             spaces: sem.spaces || defaultVectorSpaces(sem.dim || 384),
-            // Image search relevance floor (cosine distance, 0 = identical). CLIP
-            // image kNN returns its top-K for ANY query, so without a cap every
-            // search folds in unrelated photos. 0.945 calibrated against SigLIP
-            // base fp32 (embedd's default dtype): true matches measured at
-            // 0.90–0.94 across car/wine/table/audi known-item queries, noise
-            // floor starts ~0.95. (The old 0.97 default was calibrated on q8
-            // vectors.) Live-tunable per workspace (setSearchTuning) and
-            // env-overridable (CANVAS_IMAGE_MAX_DISTANCE). null/0 = no floor.
-            imageMaxDistance: typeof sem.imageMaxDistance === 'number' ? sem.imageMaxDistance : 0.945,
+            imageMaxDistance: this.#explicitCeiling ? sem.imageMaxDistance : imageCeiling(sem.spaces),
             // How the image floor is applied — see QueryEngine#imageVectorSearch.
             // 'relative' (default): keep hits within imageRelativeMargin of the
             // query's OWN best hit, capped by imageMaxDistance. Adapts to the
@@ -125,12 +129,7 @@ export default class VectorSpaces {
             imageRelativeMargin: Number.isFinite(sem.imageRelativeMargin) && sem.imageRelativeMargin > 0
                 ? sem.imageRelativeMargin
                 : 0.035,
-            // Hybrid RRF fusion weights. fts > dense: text kNN has no relevance
-            // floor, so its rank-0 hit on an irrelevant corpus would otherwise tie
-            // a rank-0 EXACT lexical match. image == fts: image kNN IS floored
-            // (imageMaxDistance), so a photo that clears the floor is as much a
-            // "real match" as a filename hit — "red car" should surface the red
-            // car photo alongside red-car.pdf, not below every ngram coincidence.
+            // Relative weights for document-level reciprocal rank fusion.
             searchWeights: {
                 fts: sem.searchWeights?.fts ?? 2,
                 dense: sem.searchWeights?.dense ?? 1,
@@ -144,13 +143,32 @@ export default class VectorSpaces {
     get primary() { return this.#vectorIndex; }
     get openedCount() { return this.#vectorSpaces.size; }
     openedIndexes() { return this.#vectorSpaces.values(); }
-    openedNames() { return this.#vectorSpaces.keys(); }
+
+    // A cold or superseded table can still be searched after a model switch.
+    // Membership ledgers are hints and cannot prove that a row is absent.
+    async purgeDocuments(ids) {
+        const { tables, error } = await this.listVectorTables();
+        if (error) { throw new Error(error); }
+        const keys = new Set(await this.#bitmapIndex.listBitmaps('internal/embed'));
+        let db;
+        for (const table of tables) {
+            if (table.active && this.#config.enabled) {
+                const vi = await this.get(table.space);
+                if (!vi?.isReady || !(await vi.writeBatch({ deletes: ids })).ok) {
+                    throw new Error(`Cannot clean vector table ${table.name}`);
+                }
+                keys.add(vi.presenceKey);
+                keys.add(this.seenKey(table.space));
+            } else {
+                db ??= await lancedb.connect(path.join(this.#rootPath, 'lance'));
+                await (await db.openTable(table.name)).delete(`id IN (${ids.join(',')})`);
+            }
+        }
+        return keys;
+    }
 
     async initialize() {
         // Dense-vector stack (best-effort: failure leaves fts-only search intact).
-        // The ledger-key migration runs FIRST: VectorIndex latches its presence
-        // bitmap key at construction, so migrating afterwards would leave it
-        // writing to the canonical key while the legacy one still held the data.
         if (this.#config.enabled) {
             try {
                 const textSpace = this.#config.spaces.text || defaultVectorSpaces(this.#config.dim).text;
@@ -223,6 +241,7 @@ export default class VectorSpaces {
     setSearchTuning(tuning = {}) {
         if (Object.prototype.hasOwnProperty.call(tuning, 'imageMaxDistance')) {
             const v = tuning.imageMaxDistance;
+            if (v === null || Number.isFinite(v)) { this.#explicitCeiling = true; }
             this.#config.imageMaxDistance = (v === null || Number.isFinite(v)) ? v : this.#config.imageMaxDistance;
         }
         if (tuning.imageFloorMode === 'absolute' || tuning.imageFloorMode === 'relative') {
@@ -283,10 +302,15 @@ export default class VectorSpaces {
             activeByTable.set(this.#vectorTableName(space, cfg), { space, model: cfg.model || null, dim: cfg.dim });
         }
 
-        let names = [];
+        const names = [];
         try {
             const db = await lancedb.connect(path.join(this.#rootPath, 'lance'));
-            names = (await db.tableNames()).filter((n) => n.startsWith('vec_'));
+            let pageToken;
+            do {
+                const page = await db.listTables({ pageToken, limit: 100 });
+                names.push(...page.tables.filter(n => n.startsWith('vec_') || activeByTable.has(n)));
+                pageToken = page.pageToken;
+            } while (pageToken);
         } catch (e) {
             debug(`listVectorTables failed: ${e.message}`);
             return { tables: [], error: e.message };
@@ -340,7 +364,7 @@ export default class VectorSpaces {
      * @param {string[]|null} schemas candidate schema keys (defaults to embeddableSchemas)
      * @returns {Promise<number[]>}
      */
-    async getUnembeddedDocIds(space = 'text', schemas = null) {
+    async getUnembeddedDocIds(space = 'text', schemas = null, { mask, after = 0, limit } = {}) {
         const cand = (Array.isArray(schemas) && schemas.length)
             ? schemas
             : Array.from(this.#config.embeddableSchemas);
@@ -353,7 +377,8 @@ export default class VectorSpaces {
         if (!set || set.isEmpty) { return []; }
         const seen = await this.#bitmapIndex.getBitmap(this.seenKey(space), false);
         if (seen) { set.andNotInPlace(seen); }
-        return set.toArray();
+        if (mask) { set.andInPlace(mask); }
+        return bitmapPage(set, set.rank(after), limit);
     }
 
     /**
@@ -364,19 +389,9 @@ export default class VectorSpaces {
     async clearSpace(space = 'text') {
         const vi = await this.get(space);
         if (!vi) { return false; }
-        // Ids currently tracked in either bitmap.
-        const seenKey = this.seenKey(space);
-        const presenceKey = this.#config.spaces[space]?.bitmapKey;
-        const ids = new Set();
-        for (const key of [seenKey, presenceKey]) {
-            if (!key) { continue; }
-            const bm = await this.#bitmapIndex.getBitmap(key, false);
-            if (bm) { for (const id of bm.toArray()) { ids.add(id); } }
-        }
-        const idArr = [...ids];
-        if (idArr.length > 0) {
-            await vi.deleteMany(idArr);                       // rows + presence untick
-            try { await this.#bitmapIndex.untickMany([seenKey], idArr); } catch (_) { }
+        if (!await vi.clear()) { return false; }
+        for (const key of [vi.presenceKey, this.seenKey(space)]) {
+            await this.#bitmapIndex.deleteBitmap(key, { force: true });
         }
         return true;
     }
@@ -399,6 +414,7 @@ export default class VectorSpaces {
         if (!spaces || Object.keys(spaces).length === 0) { return { applied: false, reason: 'no spaces supplied' }; }
 
         this.#config.spaces = spaces;
+        if (!this.#explicitCeiling) { this.#config.imageMaxDistance = imageCeiling(spaces); }
         this.#vectorSpaces.clear();
         this.#vectorIndex = null;
 
@@ -410,33 +426,6 @@ export default class VectorSpaces {
         );
         debug(`vector spaces swapped: ${JSON.stringify(applied)}`);
         return { applied: true, tables: applied, textReady: !!this.#vectorIndex };
-    }
-
-    /**
-     * Store app-provided chunk vectors for a document (the non-JSON / media path —
-     * server doesn't decode blobs, the embedd service computes and ships vectors).
-     * Content chunks use ordinal chunkIds (0..N). Negative chunkIds are RESERVED
-     * for auxiliary text chunks: -1 = user-authored comment (embedd's
-     * COMMENT_CHUNK_ID), -2 = generated summary (SUMMARY_CHUNK_ID,
-     * metadata.summary) — they never collide with content ordinals and keep
-     * provenance at the vector layer.
-     * @param {number} docId
-     * @param {string} schema
-     * @param {string} updatedAt
-     * @param {{chunkId:number, text?:string, vector:number[]}[]} chunks
-     * @param {{space?:string, model?:string}} [opts] target embedding space (default
-     *   'text') + provenance model label stamped on the rows
-     */
-    async storeDocumentEmbeddings(docId, schema, updatedAt, chunks, opts = {}) {
-        const space = opts.space || 'text';
-        const vi = await this.get(space);
-        if (!vi) { return false; }
-        // upsertChunks ticks the presence bitmap when chunks>0 (unticks otherwise).
-        await vi.upsertChunks(docId, schema, updatedAt, chunks, { model: opts.model });
-        // Always mark the doc as processed in the ledger — even a deliberate skip
-        // (0 chunks) must leave the unembedded gap, or reconcile re-fetches it forever.
-        try { await this.#bitmapIndex.tick(this.seenKey(space), Number(docId)); } catch (_) { }
-        return true;
     }
 
     /**

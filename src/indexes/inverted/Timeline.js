@@ -70,7 +70,7 @@ const TSM_TILE_SCALES = new Set(['Gyr', 'Myr', 'Kyr', 'year', 'month', 'day']);
 // layers  → { name: { scale: [ids] } } (per timeline, per scale)
 // grouped → { name: [ids] } (per timeline, scales pre-unioned) — e.g. "zeitgeist
 //           of year 600": one id list per timeline overlapping that instant
-const RANGE_MODES = new Set(['union', 'layers', 'grouped']);
+const RANGE_MODES = new Set(['union', 'layers', 'grouped', 'bitmap']);
 
 /**
  * TimelineIndex maps source/domain timelines to internal scale tiers.
@@ -744,7 +744,7 @@ export default class TimelineIndex {
             union.orInPlace(bitmap);
         }
 
-        return union.toArray();
+        return mode === 'bitmap' ? union : union.toArray();
     }
 
     /**

@@ -1,5 +1,7 @@
 'use strict';
 
+import roaring from 'roaring';
+
 import { afterEach, describe, expect, test } from '@jest/globals';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -73,13 +75,26 @@ describe('FTS ngram queries', () => {
     let dir;
     afterEach(async () => { if (dir) { await fs.rm(dir, { recursive: true, force: true }); dir = null; } });
 
+    test('a low-scoring scoped hit survives global truncation at any page size', async () => {
+        dir = await fs.mkdtemp(path.join(os.tmpdir(), 'synapsd-scoped-'));
+        const index = new LanceIndex({ rootPath: dir });
+        await index.initialize();
+        await index.writeBatch({ upserts: Array.from({ length: 1501 }, (_, i) =>
+            row(i + 1, i === 1500 ? 'kitchen ' + 'window '.repeat(100) : 'kitchen')) });
+        const scope = new roaring.RoaringBitmap32([1501, 2000]);
+        for (const limit of [10, 100]) {
+            expect((await index.ftsQuery('kitchen', scope, { limit })).pageIds).toEqual([1501]);
+        }
+        expect((await index.ftsQuery('kitchen', new roaring.RoaringBitmap32())).pageIds).toEqual([]);
+    });
+
     test('same answers before and after the rows are indexed', async () => {
         dir = await fs.mkdtemp(path.join(os.tmpdir(), 'synapsd-fts-ngram-'));
         const index = new LanceIndex({ rootPath: dir });
         await index.initialize();
         await index.writeBatch({ upserts: ROWS });
 
-        const ask = async (q, opts) => (await index.ftsQuery(q, [], opts)).pageIds.sort((a, b) => a - b);
+        const ask = async (q, opts) => (await index.ftsQuery(q, null, opts)).pageIds.sort((a, b) => a - b);
         const check = async (state) => {
             for (const [query, expected] of CASES) {
                 expect([query, state, await ask(query)]).toEqual([query, state, expected]);
@@ -101,13 +116,13 @@ describe('FTS ngram queries', () => {
         const index = new LanceIndex({ rootPath: dir });
         await index.initialize();
         await index.writeBatch({ upserts: ROWS });
-        const all = await index.ftsQuery('"augmentd"', [], { limit: 10 });
+        const all = await index.ftsQuery('"augmentd"', null, { limit: 10 });
         expect(all.totalCount).toBe(3);
-        const page = await index.ftsQuery('"augmentd"', [], { limit: 2, offset: 1 });
+        const page = await index.ftsQuery('"augmentd"', null, { limit: 2, offset: 1 });
         expect(page.totalCount).toBe(3);
         expect(page.pageIds).toEqual(all.pageIds.slice(1, 3));
         // Candidate scoping applies before verification.
-        expect((await index.ftsQuery('"augmentd"', [8, 9])).pageIds.sort()).toEqual([8, 9]);
+        expect((await index.ftsQuery('"augmentd"', new roaring.RoaringBitmap32([8, 9]))).pageIds.sort()).toEqual([8, 9]);
     });
 });
 

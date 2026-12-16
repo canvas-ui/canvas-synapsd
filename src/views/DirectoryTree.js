@@ -143,7 +143,7 @@ class DirectoryTree extends EventEmitter {
         if (!this.#db) { throw new Error('DirectoryTree requires a db reference for list()'); }
         const bitmap = await this.find(path);
         if (!bitmap || bitmap.size === 0) { return []; }
-        const oids = bitmap.toArray().slice(0, limit);
+        const oids = Array.from(bitmap.rangeUint32Array(0, limit));
         // getDocumentsByIdArray always answers with an envelope ({ data, count,
         // error }), never a bare array — an Array.isArray() guard alone silently
         // returned nothing for every call.
@@ -547,7 +547,7 @@ class DirectoryTree extends EventEmitter {
             await this.#collection.createBitmap(clone.id, sourceBitmap);
             // The copy holds the documents of its source. Each document's
             // reverse index entry is what names the folders it is filed in.
-            await this.#db?.synapses?.addToMany(sourceBitmap.toArray(), [this.#collection.makeKey(clone.id)]);
+            await this.#db?.synapses?.addToMany(sourceBitmap, [this.#collection.makeKey(clone.id)]);
         }
 
         if (recursive) {
@@ -589,7 +589,7 @@ class DirectoryTree extends EventEmitter {
         const bitmap = await this.#collection.getBitmap(nodeId, false);
         if (!bitmap || bitmap.size === 0) { return; }
         const key = this.#collection.makeKey(nodeId);
-        for (const docId of bitmap.toArray()) {
+        for (const docId of bitmap) {
             // Bitmap itself is deleted right after — skip the untick.
             await synapses.removeSynapses(docId, key, { syncBitmaps: false }).catch(() => null);
         }

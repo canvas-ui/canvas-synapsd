@@ -24,7 +24,6 @@ export default class DocumentWriter {
     #trees;
     #writes;
     #derived;
-    #vectors;
     #checksumIndex;
     #internalStore;
     #getTimeline;
@@ -33,13 +32,12 @@ export default class DocumentWriter {
     #getDeletedBitmap;
     #getById;
     #getByChecksumString;
-    constructor({ documents, bitmapIndex, trees, writes, derived, vectors, checksumIndex, internalStore, getTimeline, searchQueue, getAllBitmap, getDeletedBitmap, getById, getByChecksumString }) {
+    constructor({ documents, bitmapIndex, trees, writes, derived, checksumIndex, internalStore, getTimeline, searchQueue, getAllBitmap, getDeletedBitmap, getById, getByChecksumString }) {
         this.#documents = documents;
         this.#bitmapIndex = bitmapIndex;
         this.#trees = trees;
         this.#writes = writes;
         this.#derived = derived;
-        this.#vectors = vectors;
         this.#checksumIndex = checksumIndex;
         this.#internalStore = internalStore;
         this.#getTimeline = getTimeline;
@@ -111,6 +109,7 @@ export default class DocumentWriter {
                 let previous = null;
                 let moved = null;
                 let textChanged = null;
+                let dataChanged = false;
 
                 // Dedup priority: a supplied id is an UPDATE of exactly that
                 // document — the id is the stable key every bitmap/timeline/
@@ -132,7 +131,7 @@ export default class DocumentWriter {
                         isUpdate = true;
                         // Snapshot previous state BEFORE update() mutates in place,
                         // so stale checksums/timelines/device tags can be cleaned.
-                        ({ parsed, previous, moved, textChanged } = this.#prepareUpdate(existing, doc, { canonicalId: suppliedId, asserted: featureBitmaps }));
+                        ({ parsed, previous, moved, textChanged, dataChanged } = this.#prepareUpdate(existing, doc, { canonicalId: suppliedId, asserted: featureBitmaps }));
                     } else {
                         // Same rule as put(): a named id that is not here is an
                         // error, never a silent insert under a fresh id.
@@ -166,7 +165,7 @@ export default class DocumentWriter {
 
                 validateDocumentRelations(parsed);
 
-                const entry = { parsed, existing: !!existing, isUpdate, previous, docFeatures, moved, textChanged };
+                const entry = { parsed, existing: !!existing, isUpdate, previous, docFeatures, moved, textChanged, dataChanged };
                 prepared.push(entry);
                 inputs.push({ entry, reused: false });
                 if (!isUpdate) {
@@ -208,12 +207,12 @@ export default class DocumentWriter {
         // An update by id rewrites its FTS row when the schema's search fields
         // produce different text (a moved file is found by its new path); a
         // content-addressed write when its searchable content changed.
-        const changes = prepared.map(({ parsed, isUpdate, previous, docFeatures, textChanged }) => {
+        const changes = prepared.map(({ parsed, isUpdate, previous, docFeatures, textChanged, dataChanged }) => {
             const change = preparedChange({
                 after: parsed, before: previous, features: docFeatures, context: contextSpec,
                 directories: [directorySpec], operation: isUpdate ? 'update' : 'insert',
             });
-            return isUpdate ? { ...change, searchChanged: change.searchChanged || textChanged } : change;
+            return isUpdate ? { ...change, embeddingChanged: dataChanged || change.searchChanged, searchChanged: change.searchChanged || textChanged } : change;
         });
         try {
             await this.#commitChanges(changes, { batchTick: true });
@@ -449,6 +448,7 @@ export default class DocumentWriter {
             replaceChecksums: true,
         });
 
+        change.embeddingChanged = dataChanged || change.searchChanged;
         try {
             await this.#commitChanges([change]);
             this.#writes.journal({
@@ -471,15 +471,6 @@ export default class DocumentWriter {
             if (textChanged || change.searchChanged) {
                 this.#writes.afterCommit(() => this.#searchQueue.upsertText([parseInitializeDocument(updatedDocument)]));
             }
-            // Content changed → the doc must be re-embedded. The external embedd
-            // service reacts to DOCUMENT_UPDATED; here we drop it from the seen
-            // ledger so a reconcile re-embeds it even if the live event is missed.
-            if (change.searchChanged || dataChanged) {
-                for (const space of this.#vectors.openedNames()) {
-                    try { await this.#bitmapIndex.untick(this.#vectors.seenKey(space), Number(updatedDocument.id)); } catch (_) { }
-                }
-            }
-
             return updatedDocument.id;
         } catch (error) {
             debug(`put/update: Error during update: ${error.message}`);
@@ -660,6 +651,13 @@ export default class DocumentWriter {
             // Row version is minted HERE and only here: whatever the caller put
             // on the parsed document is discarded. Two changes to the same id in
             // one batch chain off each other, not off the same stale snapshot.
+            const invalidated = changes.filter(c => c.before && (c.embeddingChanged ?? c.searchChanged)).map(c => c.id);
+            if (invalidated.length) {
+                this.#writes.afterCommit(() => this.#searchQueue.invalidateVectors(invalidated));
+                for (const key of await this.#bitmapIndex.listBitmaps('internal/embed/seen')) {
+                    await this.#bitmapIndex.untick(key, invalidated);
+                }
+            }
             const minted = new Map();
             for (const change of changes) {
                 const { id, after, before, operation } = change;

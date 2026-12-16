@@ -1,5 +1,7 @@
 'use strict';
 
+import roaring from 'roaring';
+import { bitmapBatches } from '../bitmaps/pages.js';
 import fs from 'fs';
 import path from 'path';
 import debugInstance from 'debug';
@@ -134,11 +136,6 @@ export function isIdentifierQuery(queryString) {
     return identifiers * 2 >= tokens.length;
 }
 
-// Ranked hits are verified in id-batches of this size until the page is full.
-const PHRASE_VERIFY_CHUNK = 200;
-// Row budget for an unpaged (limit 0) FTS query.
-const UNBOUNDED_FETCH = 10_000_000;
-
 /**
  * LanceIndex - FTS and vector search via LanceDB
  *
@@ -192,11 +189,11 @@ class LanceIndex {
      * @returns {{ ok: boolean, tick: number[], untick: number[] }}
      */
     async writeBatch({ upserts = [], deletes = [] } = {}) {
-        if (!this.#table) { return { ok: true, tick: [], untick: [] }; }
+        if (!this.#table) { return { ok: false, tick: [], untick: [] }; }
         const rows = new Map();
         for (const doc of upserts) { if (doc?.id) { rows.set(Number(doc.id), this.#row(doc)); } }
         const removed = deletes.map(Number).filter((id) => id && !rows.has(id));
-        const stale = await this.#idsWithRows([...rows.keys(), ...removed]);
+        const stale = [...await this.#idsWithRows([...rows.keys()]), ...removed];
         try {
             if (stale.length) { await this.#table.delete(`id IN (${stale.join(',')})`); }
             if (rows.size) { await this.#table.add([...rows.values()]); }
@@ -266,91 +263,12 @@ class LanceIndex {
         }
     }
 
-    async addMany(docs) {
-        if (!this.#table || !Array.isArray(docs) || docs.length === 0) { return; }
-
-        const rowsById = new Map();
-        for (const doc of docs) {
-            if (!doc || !doc.id) { continue; }
-            rowsById.set(Number(doc.id), this.#row(doc));
-        }
-
-        const rows = Array.from(rowsById.values());
-        const ids = Array.from(rowsById.keys());
-        if (rows.length === 0) { return; }
-
-        try {
-            const stale = await this.#idsWithRows(ids);
-            if (stale.length) { await this.#table.delete?.(`id IN (${stale.join(',')})`); }
-            await this.#table.add(rows);
-        } catch (e) {
-            debug(`LanceIndex addMany failed: ${e.message}`);
-            return;
-        }
-
-        if (this.#bitmapIndex) {
-            try { await this.#bitmapIndex.tickMany([this.#ftsBitmapKey], ids); } catch (_) { }
-        }
-    }
-
-    async upsert(doc) {
-        if (!this.#table || !doc || !doc.id) { return; }
-
-        const row = this.#row(doc);
-
-        if ((await this.#idsWithRows([doc.id])).length) {
-            try { await this.#table.delete?.(`id = ${doc.id}`); } catch (_) { }
-        }
-        await this.#table.add([row]);
-
-        if (this.#bitmapIndex) {
-            try { await this.#bitmapIndex.tick(this.#ftsBitmapKey, doc.id); } catch (_) { }
-        }
-    }
-
-    // Returns true when the fts row is gone (or nothing to clean), false when the
-    // delete threw. Callers gate doc-ID free-pool admission on this — a failed
-    // clean must NOT recycle the id (a reused id with a stale fts row corrupts
-    // search). Nothing to clean (no table) counts as success.
-    async delete(docId) {
-        if (!this.#table || !docId) { return true; }
-        try {
-            await this.#table.delete?.(`id = ${docId}`);
-        } catch (e) {
-            debug(`LanceIndex delete failed for ${docId}: ${e.message}`);
-            return false;
-        }
-        if (this.#bitmapIndex) {
-            try { await this.#bitmapIndex.untick(this.#ftsBitmapKey, docId); } catch (_) { }
-        }
-        return true;
-    }
-
-    // Batch variant. Bulk table.delete is all-or-nothing, so success/failure is
-    // batch-wide. See delete() for why callers gate pool admission on the result.
-    async deleteMany(docIds) {
-        if (!this.#table) { return true; }
-        if (!Array.isArray(docIds) || docIds.length === 0) { return true; }
-        const ids = docIds.filter(id => id != null);
-        if (ids.length === 0) { return true; }
-        try {
-            await this.#table.delete(`id IN (${ids.join(',')})`);
-        } catch (e) {
-            debug(`LanceIndex deleteMany failed: ${e.message}`);
-            return false;
-        }
-        if (this.#bitmapIndex) {
-            try { await this.#bitmapIndex.untickMany([this.#ftsBitmapKey], ids); } catch (_) { }
-        }
-        return true;
-    }
-
     /**
      * BM25 full-text search via LanceDB index.
      * Returns { pageIds, totalCount, error } — caller loads docs from LMDB.
-     * candidateIds: if non-empty, results are post-filtered to this set.
+     * Scope is a Roaring bitmap. Only null means unrestricted.
      */
-    async ftsQuery(queryString, candidateIds = [], opts = {}) {
+    async ftsQuery(queryString, scope = null, opts = {}) {
         await this.#readBarrier?.();
         if (!this.#table) {
             return { pageIds: [], totalCount: 0, error: 'LanceDB not ready' };
@@ -359,7 +277,7 @@ class LanceIndex {
         // limit 0 = every match (the spec's explicit opt-in), paged by nothing.
         const limit = Math.max(0, Number(opts.limit ?? 50));
         const offset = Math.max(0, Number(opts.offset ?? 0));
-        const candidateSet = candidateIds.length > 0 ? new Set(candidateIds) : null;
+        if (scope?.isEmpty) { return { pageIds: [], totalCount: 0, error: null }; }
 
         const parsed = parseSearchText(queryString, { match: opts.match });
         if (parsed.phrases.length === 0 && parsed.words.length === 0) {
@@ -368,96 +286,67 @@ class LanceIndex {
             return { pageIds: [], totalCount: 0, error: null };
         }
 
-        // Overfetch so post-filtering + pagination still yields enough results,
-        // AND so totalCount reflects the real match count (not just the page). The
-        // unscoped branch previously fetched only limit+offset rows, which capped
-        // totalCount at the page size and broke deep pagination on whole-workspace
-        // search (every query looked like the same fixed candidate set).
-        // The candidate set does NOT bound this. Filtering happens AFTER the BM25
-        // search (Lance ranks the whole table, we keep the survivors), so fetching
-        // only candidateSet.size rows asked for the globally top-N and then kept
-        // whichever of those happened to be candidates — with a narrow scope
-        // (`?ids=…`, one tree path, a camera frame's kNN survivors) the answer was
-        // usually EMPTY, and the tighter you scoped the more likely it vanished.
-        // Exactly backwards: narrowing must sharpen a search, not silence it.
-        const fetchLimit = limit > 0 ? (limit + offset) * 10 + 1000 : UNBOUNDED_FETCH;
-
+        // A small scope can be applied inside Lance. For a broad mask, stream
+        // BM25 rows and test membership before counting against the page budget.
+        const budget = opts.membersOnly || !limit ? Infinity : (limit + offset) * 10 + 1000;
+        const verify = parsed.phrases.length || parsed.excludedPhrases.length || parsed.excludedWords.length;
         const run = async (requireAllWords) => {
-            const ftsQueryObj = await this.#buildFtsQuery(parsed, { requireAllWords });
-            const rows = await this.#table
-                .search(ftsQueryObj)
-                // _score is BM25-ordered; selecting it explicitly silences Lance's
-                // scoring-autoprojection deprecation warning. Rows come back ranked.
-                .select(['id', '_score'])
-                .limit(fetchLimit)
-                .toArray();
-            let ranked = Array.from(new Set(rows.map(r => Number(r.id))));
-            if (candidateSet) { ranked = ranked.filter(id => candidateSet.has(id)); }
-            return ranked;
+            const query = this.#table.search(await this.#buildFtsQuery(parsed, { requireAllWords }));
+            const members = new roaring.RoaringBitmap32();
+            const pageIds = [];
+            const columns = verify ? ['id', '_score', this.#ftsColumn] : ['id', '_score'];
+            const needles = parsed.phrases.map(foldSearchText);
+            const forbidden = [...parsed.excludedPhrases, ...parsed.excludedWords].map(foldSearchText);
+            let pushed = false;
+            if (scope && scope.maximum() - scope.minimum() + 1 === scope.size) {
+                query.where(`id BETWEEN ${scope.minimum()} AND ${scope.maximum()}`);
+                pushed = true;
+            }
+            query.limit((!scope || pushed) && !verify && Number.isFinite(budget) ? budget : 0x7fffffff);
+            outer: for await (const batch of query.select(columns)) {
+                for (const row of batch) {
+                    const id = Number(row.id);
+                    if ((scope && !scope.has(id)) || members.has(id)) { continue; }
+                    if (verify) {
+                        const text = foldSearchText(row[this.#ftsColumn] || '');
+                        if (!needles.every(n => text.includes(n)) || forbidden.some(n => text.includes(n))) { continue; }
+                    }
+                    if (!opts.membersOnly && members.size >= offset && (!limit || pageIds.length < limit)) { pageIds.push(id); }
+                    members.add(id);
+                    if (members.size >= budget || members.size === scope?.size) { break outer; }
+                }
+            }
+            return { pageIds, totalCount: members.size, error: null, ...(opts.membersOnly ? { members } : {}) };
         };
-
-        let rankedIds;
         try {
-            // Several clauses: every word must match. Only when that finds
-            // nothing (one word typo'd or absent) widen to any word, so the
-            // search narrows by default but never blanks. Phrases stay required.
             const strict = parsed.words.length + parsed.phrases.length > 1;
-            rankedIds = await run(strict);
-            if (rankedIds.length === 0 && strict && parsed.words.length > 0) { rankedIds = await run(false); }
+            const result = await run(strict);
+            if (!result.totalCount && strict && parsed.words.length) { return await run(false); }
+            return result;
         } catch (e) {
             debug(`ftsQuery: BM25 search failed: ${e.message}`);
             return { pageIds: [], totalCount: 0, error: e.message };
         }
-        if ((parsed.phrases.length || parsed.excludedPhrases.length || parsed.excludedWords.length) && rankedIds.length) {
-            rankedIds = await this.#verifyText(rankedIds, parsed, limit > 0 ? offset + limit : Infinity);
-        }
-
-        const totalCount = rankedIds.length;
-        const pageIds = rankedIds.slice(offset, limit > 0 ? offset + limit : undefined);
-        return { pageIds, totalCount, error: null };
     }
 
-    async backfill(bitmapIndex, documentsStore, parseDoc, limit = 2000) {
-        try {
-            if (!this.#table) { return; }
-
-            const processedBitmap = await bitmapIndex.getBitmap(this.#ftsBitmapKey, false);
-
-            const idsToProcess = [];
-            let skipped = 0;
-            for await (const { key } of documentsStore.getRange()) {
-                const docId = Number(key);
-                if (!Number.isInteger(docId) || docId <= 0) {
-                    continue;
-                }
-                if (processedBitmap && processedBitmap.has(docId)) {
-                    skipped++;
-                    continue;
-                }
-                idsToProcess.push(docId);
-                if (limit > 0 && idsToProcess.length >= limit) {
-                    break;
-                }
-            }
-
-            if (idsToProcess.length === 0) { return; }
-
-            debug(`backfill: skipped ${skipped} already indexed docs, processing ${idsToProcess.length}`);
+    async backfill(live, documentsStore, parseDoc, batchSize = 1000, { all = false, onProgress } = {}) {
+        if (!this.#table || !live?.size) { return; }
+        const covered = await this.#bitmapIndex.getBitmap(this.#ftsBitmapKey, false);
+        const missing = covered ? roaring.RoaringBitmap32.andNot(live, covered) : live.clone();
+        let indexed = live.size - missing.size;
+        for (const ids of bitmapBatches(missing, batchSize)) {
             const docs = [];
-            for (const docId of idsToProcess) {
-                try {
-                    const docData = await documentsStore.get(docId);
-                    if (docData) { docs.push(parseDoc(docData)); }
-                } catch (e) {
-                    debug(`backfill: failed to read doc ${docId}: ${e.message}`);
-                }
+            for (const row of await documentsStore.getMany(ids)) {
+                if (!row) { continue; }
+                try { docs.push(parseDoc(row)); }
+                catch (e) { debug(`backfill: failed to parse doc ${row.id}: ${e.message}`); }
             }
-
-            await this.addMany(docs);
-            const processed = docs.length;
-            debug(`backfill: processed ${processed} documents`);
-        } catch (e) {
-            debug(`backfill: error ${e.message}`);
+            const result = await this.writeBatch({ upserts: docs });
+            if (!result.ok) { throw new Error('Failed to backfill search index'); }
+            if (result.tick.length) { await this.#bitmapIndex.tick(this.#ftsBitmapKey, result.tick); }
+            indexed += result.tick.length;
+            onProgress?.({ indexed, totalDocs: live.size });
+            if (!all) { break; }
         }
     }
 
@@ -563,38 +452,6 @@ class LanceIndex {
         if (clauses.length === 0) { return null; }
         if (clauses.length === 1) { return clauses[0][1]; }
         return new BooleanQuery(clauses);
-    }
-
-    /**
-     * Drop gram-level hits whose text does not actually contain every phrase,
-     * or does contain an excluded word or phrase. Hits are checked best-first
-     * in batches until `need` survivors are found; hits past that window keep
-     * the gram verdict (a full-gram match is already a near-certain substring
-     * match), so a page costs a bounded number of row reads however many hits
-     * there are. Order is preserved.
-     */
-    async #verifyText(rankedIds, { phrases, excludedPhrases, excludedWords }, need) {
-        const needles = phrases.map(foldSearchText);
-        const forbidden = [...excludedPhrases, ...excludedWords].map(foldSearchText);
-        const survivors = [];
-        let i = 0;
-        while (i < rankedIds.length && survivors.length < need) {
-            const chunk = rankedIds.slice(i, i + PHRASE_VERIFY_CHUNK);
-            i += chunk.length;
-            let rows;
-            try {
-                rows = await this.#table.query().where(`id IN (${chunk.join(',')})`).select(['id', this.#ftsColumn]).toArray();
-            } catch (e) {
-                debug(`verifyText: row read failed, keeping gram verdict: ${e.message}`);
-                return survivors.concat(rankedIds.slice(i - chunk.length));
-            }
-            const texts = new Map(rows.map((r) => [Number(r.id), foldSearchText(r[this.#ftsColumn] || '')]));
-            for (const id of chunk) {
-                const text = texts.get(id);
-                if (text !== undefined && needles.every((n) => text.includes(n)) && !forbidden.some((n) => text.includes(n))) { survivors.push(id); }
-            }
-        }
-        return survivors.concat(rankedIds.slice(i));
     }
 
     async #ensureFtsIndex() {

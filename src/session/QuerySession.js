@@ -64,6 +64,7 @@ export default class QuerySession {
         emit = 'delta',
         combinator = 'and',
         debounceMs = 0,
+        maxDistance,
         limit,
         offset,
     } = {}) {
@@ -77,7 +78,7 @@ export default class QuerySession {
         this.#emit = emit;
         this.#combinator = combinator;
         this.#debounceMs = Math.max(0, debounceMs | 0);
-        this.#pageOpts = { limit, offset };
+        this.#pageOpts = { limit, offset, maxDistance };
 
         // Subscribe to the precise per-key membership signal for live invalidation.
         this.#onMembership = (evt) => this.#handleMembershipChanged(evt);
@@ -189,6 +190,7 @@ export default class QuerySession {
         const opts = {
             limit: limit ?? this.#pageOpts.limit,
             offset: offset ?? this.#pageOpts.offset,
+            maxDistance: this.#pageOpts.maxDistance,
         };
         if (mode) { opts.mode = mode; }
         return await this.#db.rank(this.#combined, match, opts);
@@ -228,7 +230,7 @@ export default class QuerySession {
             operands: [...this.#operands.entries()].map(([label, op]) => ({
                 label, spec: op.spec, frozenSpec: op.frozenSpec, coarse: op.coarse,
             })),
-            prevIds: this.#combined === null ? null : this.#combined.toArray(),
+            previous: this.#combined?.serialize(true).toString('base64') ?? null,
         };
     }
 
@@ -245,7 +247,7 @@ export default class QuerySession {
         });
         // Restore prior snapshot so the first recompute emits a correct delta
         // (against what the session previously matched) rather than "all added".
-        if (Array.isArray(json.prevIds)) { session.#prevIds = new RoaringBitmap32(json.prevIds); }
+        if (json.previous) { session.#prevIds = RoaringBitmap32.deserialize(Buffer.from(json.previous, 'base64'), true); }
 
         for (const o of (json.operands || [])) {
             const operand = { spec: o.spec, frozenSpec: o.frozenSpec ?? o.spec, bitmap: null, collectionKeys: [], coarse: false, dirty: false };
@@ -373,7 +375,7 @@ export default class QuerySession {
             // the constraint state actually changed (prev had members → now all).
             if (this.#prevIds.size > 0 || this.#emit !== 'delta') {
                 this.#prevIds = new RoaringBitmap32();
-                void this.#fire([], []);
+                void this.#fire(new RoaringBitmap32(), new RoaringBitmap32());
             }
             return;
         }
@@ -384,14 +386,14 @@ export default class QuerySession {
         if (added.isEmpty && removed.isEmpty) { return; }
 
         this.#prevIds = combined.clone();
-        void this.#fire(added.toArray(), removed.toArray());
+        void this.#fire(added, removed);
     }
 
     async #fire(added, removed) {
         if (this.#listeners.size === 0) { return; }
         let payload;
         if (this.#emit === 'delta') {
-            payload = { added, removed, count: this.#combined === null ? null : this.#combined.size };
+            payload = { added: added.toArray(), removed: removed.toArray(), count: this.#combined === null ? null : this.#combined.size };
         } else if (this.#emit === 'ids') {
             payload = { ids: this.#combined === null ? null : this.#combined.toArray(), count: this.#combined === null ? null : this.#combined.size };
         } else { // page

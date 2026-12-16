@@ -158,8 +158,7 @@ export async function applyTimelineFilter(filter, timelineIndex) {
     // caller got a confident wrong answer. A timeline that simply does not exist
     // still returns an empty result (queryInterval handles that), so only genuine
     // operand errors surface.
-    const ids = await timelineIndex.queryInterval(filter.name, filter.start, filter.end);
-    return ids && ids.length > 0 ? new RoaringBitmap32(ids) : new RoaringBitmap32();
+    return timelineIndex.queryInterval(filter.name, filter.start, filter.end, { mode: 'bitmap' });
 }
 
 /**

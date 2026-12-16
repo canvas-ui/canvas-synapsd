@@ -18,7 +18,6 @@ describe('searchRefined (stateless multi-query fold) — non-FTS branches', () =
         const LanceIndex = (await import('../src/indexes/lance/index.js')).default;
         LanceIndex.prototype.initialize = async function () {};
         LanceIndex.prototype.backfill = async function () {};
-        LanceIndex.prototype.addMany = async function () {};
         db = new Db({ path: rootPath, backupOnOpen: false, backupOnClose: false });
         await db.start();
     });

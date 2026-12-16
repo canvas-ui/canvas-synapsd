@@ -1,5 +1,6 @@
 import { isAvailableLocation } from '../utils/document-locations.js';
 import { rowFeatureKeys } from './PreparedChange.js';
+import { bitmapBatches } from '../indexes/bitmaps/pages.js';
 import debugInstance from 'debug';
 import { parseLocationUrl } from '../utils/path-helpers.js';
 import { parseContextSpecForInsert } from '../utils/parsing.js';
@@ -118,8 +119,11 @@ export default class DerivedIndexes {
         this.#deviceFacets.clear();
         try {
             const bitmap = await this.#bitmapIndex.OR([DEVICE_SCHEMA_NAME]);
-            const docs = bitmap && !bitmap.isEmpty ? await this.#documents.getMany(bitmap.toArray()) : [];
-            for (const doc of docs) { this.cacheDeviceFacets(doc); }
+            if (bitmap) {
+                for (const ids of bitmapBatches(bitmap)) {
+                    for (const doc of await this.#documents.getMany(ids)) { this.cacheDeviceFacets(doc); }
+                }
+            }
             debug(`Loaded facets for ${this.#deviceFacets.size} device(s)`);
         } catch (error) {
             debug(`Device facet preload skipped: ${error.message}`);
@@ -174,7 +178,7 @@ export default class DerivedIndexes {
         // above it, and a new facet inherits the reconcile by existing.
         const staleKeys = previous.filter((k) => !facets.includes(k));
 
-        for (const docId of bitmap.toArray()) {
+        for (const docId of bitmap) {
             // NB: documents.get() is SYNCHRONOUS (lmdb-js returns the value, not a
             // promise) — do not attach .catch() to it.
             const stored = await this.#documents.get(docId);

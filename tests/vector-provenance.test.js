@@ -20,13 +20,13 @@ describe('vector provenance + dim guard', () => {
         await vi.initialize();
         expect(vi.isReady).toBe(true);
 
-        await vi.upsertChunks(1, 'data/schema/note', '2026-07-17T00:00:00Z', [
+        await vi.writeBatch({ upserts: [{ docId: 1, schema: 'data/schema/note', updatedAt: '2026-07-17T00:00:00Z', chunks: [
             { chunkId: 0, text: 'hello', vector: vec(8) },
-        ]);
+        ] }] });
         // Per-push model override wins over the space-level default.
-        await vi.upsertChunks(2, 'data/schema/note', '2026-07-17T00:00:00Z', [
+        await vi.writeBatch({ upserts: [{ docId: 2, schema: 'data/schema/note', updatedAt: '2026-07-17T00:00:00Z', model: 'test-model-b', chunks: [
             { chunkId: 0, text: 'world', vector: vec(8, 0.1) },
-        ], { model: 'test-model-b' });
+        ] }] });
 
         const db = await lancedb.connect(rootPath);
         const table = await db.openTable('vec_test');
@@ -43,9 +43,9 @@ describe('vector provenance + dim guard', () => {
         const rootPath = await tmpRoot();
         const v8 = new VectorIndex({ rootPath, tableName: 'vec_guard', dim: 8 });
         await v8.initialize();
-        await v8.upsertChunks(7, 'data/schema/note', '2026-07-17T00:00:00Z', [
+        await v8.writeBatch({ upserts: [{ docId: 7, schema: 'data/schema/note', updatedAt: '2026-07-17T00:00:00Z', chunks: [
             { chunkId: 0, text: 'precious', vector: vec(8) },
-        ]);
+        ] }] });
 
         // Reopen the same table under a different configured dim (the qwen-VL /
         // Matryoshka scenario). Must refuse, not drop.
@@ -74,9 +74,9 @@ describe('vector provenance + dim guard', () => {
         await v16.initialize();
         expect(v16.isReady).toBe(true);
 
-        await v16.upsertChunks(3, 'data/schema/note', '2026-07-17T00:00:00Z', [
+        await v16.writeBatch({ upserts: [{ docId: 3, schema: 'data/schema/note', updatedAt: '2026-07-17T00:00:00Z', chunks: [
             { chunkId: 0, text: 'resized', vector: vec(16) },
-        ]);
+        ] }] });
         const db = await lancedb.connect(rootPath);
         const table = await db.openTable('vec_empty');
         expect(await table.countRows()).toBe(1);
@@ -105,9 +105,9 @@ describe('vector provenance + dim guard', () => {
         expect(vi.isReady).toBe(true);
 
         // Old row got the backfill defaults; a new upsert carries real provenance.
-        await vi.upsertChunks(43, 'data/schema/note', '2026-07-17T00:00:00Z', [
+        await vi.writeBatch({ upserts: [{ docId: 43, schema: 'data/schema/note', updatedAt: '2026-07-17T00:00:00Z', chunks: [
             { chunkId: 0, text: 'new row', vector: vec(8, 0.2) },
-        ]);
+        ] }] });
         const rows = await (await db.openTable('vec_legacy')).query().toArray();
         const byId = new Map(rows.map((r) => [Number(r.id), r]));
         expect(byId.get(42).model).toBe('');
@@ -116,7 +116,7 @@ describe('vector provenance + dim guard', () => {
         expect(byId.get(43).embeddedAt).toMatch(/^\d{4}/);
 
         // Search still works across mixed provenance rows.
-        const res = await vi.vectorSearch(vec(8, 0.2), [], { limit: 5 });
+        const res = await vi.vectorSearch(vec(8, 0.2), null, { limit: 5 });
         expect(res.error).toBeNull();
         expect(res.pageIds.length).toBeGreaterThan(0);
     });

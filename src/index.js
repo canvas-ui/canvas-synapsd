@@ -5,6 +5,7 @@ import EventEmitter from 'eventemitter2';
 import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module';
+import { bitmapPage, bitmapBatches } from './indexes/bitmaps/pages.js';
 import { parseSpec } from './utils/spec.js';
 import debugInstance from 'debug';
 const debug = debugInstance('canvas:synapsd');
@@ -255,6 +256,7 @@ class SynapsD extends EventEmitter {
         // FTS rows, vectors and their compaction: written behind the user's
         // write, off the write lock (see SearchWriteQueue).
         this.#searchQueue = new SearchWriteQueue({
+            getDocument: id => this.documents.get(id),
             getLance: () => this.#lanceIndex,
             vectors: this.#vectors,
             bitmapIndex: this.bitmapIndex,
@@ -274,7 +276,6 @@ class SynapsD extends EventEmitter {
             trees: this.#trees,
             writes: this.#writes,
             derived: this.#derived,
-            vectors: this.#vectors,
             checksumIndex: this.#checksumIndex,
             internalStore: this.#internalStore,
             getTimeline: () => this.#timelineIndex,
@@ -290,7 +291,6 @@ class SynapsD extends EventEmitter {
             bitmapIndex: this.bitmapIndex,
             writes: this.#writes,
             derived: this.#derived,
-            vectors: this.#vectors,
             checksumIndex: this.#checksumIndex,
             getTimeline: () => this.#timelineIndex,
             getGeo: () => this.#geoIndex,
@@ -496,19 +496,9 @@ class SynapsD extends EventEmitter {
         await this.#lanceIndex.initialize();
         this.#lanceIndex.setReadBarrier(() => this.#searchQueue.settle());
         this.#searchQueue.open();
-        if (restoring) {
-            // Normal startup opportunistically backfills 1000 rows. A restore
-            // must finish the whole index, including documents beyond that cap.
-            const total = await this.documents.getCount();
-            let indexed = 0;
-            while (indexed < total) {
-                await this.#lanceIndex.backfill(this.bitmapIndex, this.documents, parseInitializeDocument, 1000);
-                const next = (await this.#lanceIndex.stats()).indexedDocs || 0;
-                if (next <= indexed) { throw new Error('Restored database search rebuild stalled; retry workspace startup'); }
-                indexed = next;
-            }
-        } else {
-            await this.#lanceIndex.backfill(this.bitmapIndex, this.documents, parseInitializeDocument, 1000);
+        await this.#lanceIndex.backfill(this.allDocumentsBitmap, this.documents, parseInitializeDocument, 1000, { all: restoring });
+        if (restoring && (await this.#lanceIndex.stats()).indexedDocs !== await this.documents.getCount()) {
+            throw new Error('Restored database search rebuild stalled. Retry workspace startup.');
         }
 
         await this.#vectors.initialize();
@@ -989,10 +979,12 @@ class SynapsD extends EventEmitter {
      * @param {string[]|null} schemas candidate schema keys (defaults to embeddableSchemas)
      * @returns {Promise<number[]>}
      */
-    async getUnembeddedDocIds(space = 'text', schemas = null) {
+    async getUnembeddedDocIds(space = 'text', schemas = null, { scope, after = 0, limit } = {}) {
         // Ledger reads see queued embedding writes (read-your-writes).
         await this.#searchQueue.settle();
-        return this.#vectors.getUnembeddedDocIds(space, schemas);
+        const mask = scope ? await this.#scopeBitmap(scope) : null;
+        if (scope && !mask) { throw new Error(`Unknown scope: ${scope}`); }
+        return this.#vectors.getUnembeddedDocIds(space, schemas, { mask, after, limit });
     }
 
     /**
@@ -1039,7 +1031,7 @@ class SynapsD extends EventEmitter {
      * @param {string} schema
      * @param {string} updatedAt
      * @param {{chunkId:number, text?:string, vector:number[]}[]} chunks
-     * @param {{space?:string, model?:string}} [opts] target embedding space (default
+     * @param {{space?:string, model?:string, revision?:{version:number,createdAt:string}}} [opts] target embedding space (default
      *   'text') + provenance model label stamped on the rows
      */
     async storeDocumentEmbeddings(docId, schema, updatedAt, chunks, opts = {}) {
@@ -1079,7 +1071,11 @@ class SynapsD extends EventEmitter {
         return rows.filter(row => row && (!scope || row.size > 0));
     }
 
-    async getBitmap(key, { includeData = false, scopeBitmap = null } = {}) {
+    async getBitmap(key, { includeData = false, scopeBitmap = null, scope } = {}) {
+        if (scope) {
+            scopeBitmap = await this.#scopeBitmap(scope);
+            if (!scopeBitmap) { throw new Error(`Unknown scope: ${scope}`); }
+        }
         if (!key || typeof key !== 'string') { throw new Error('Bitmap key is required'); }
         const storedBitmap = await this.bitmapIndex.getBitmap(key, false);
         if (!storedBitmap) { return null; }
@@ -1134,13 +1130,14 @@ class SynapsD extends EventEmitter {
             if (!name) { throw new Error('Dataset name required'); }
             const key = normalizeBitmapKey(String(name).startsWith('data/dataset/') ? String(name) : `data/dataset/${name}`);
             const bitmap = await this.bitmapIndex.getBitmap(key, false);
-            const ids = bitmap ? bitmap.toArray() : [];
             let documentsDeleted = 0;
-            let failed = [];
-            if (dropDocuments && ids.length > 0) {
-                const result = await this.#deletion.deleteMany(ids);
-                documentsDeleted = result.successful.length;
-                failed = result.failed;
+            const failed = [];
+            if (dropDocuments && bitmap) {
+                for (const ids of bitmapBatches(bitmap.clone())) {
+                    const result = await this.#deletion.deleteMany(ids);
+                    documentsDeleted += result.successful.length;
+                    failed.push(...result.failed);
+                }
             }
             // deleteMany untick paths may have already emptied it; remove regardless.
             await this.bitmapIndex.deleteBitmap(key, { force: true });
@@ -1365,7 +1362,13 @@ class SynapsD extends EventEmitter {
      * when the scope names no tree, so callers can tell "no such tree" from
      * "tree is empty".
      */
-    async documentIdsUnderScope(scope) {
+    async documentIdsUnderScope(scope, { countOnly = false } = {}) {
+        const bitmap = await this.#scopeBitmap(scope);
+        if (!bitmap) { return null; }
+        return countOnly ? bitmap.size : bitmap.toArray();
+    }
+
+    async #scopeBitmap(scope) {
         if (typeof scope !== 'string' || scope.length === 0) { return null; }
         const m = scope.match(/^([a-zA-Z0-9_-]+):\/\/?(.*)$/);
         const alias = m ? m[1].toLowerCase() : null;
@@ -1382,10 +1385,10 @@ class SynapsD extends EventEmitter {
         // A context path is the AND of its layers, which already covers
         // everything filed deeper; a directory path needs its subtree union.
         if (tree.type === 'context') {
-            return tree.pathExists(path) ? await tree.memberIds(path) : [];
+            return tree.pathExists(path) ? tree.membershipBitmap(path) : new RoaringBitmap32();
         }
         const bitmap = await tree.findRecursive(path);
-        return bitmap ? bitmap.toArray() : [];
+        return bitmap ?? new RoaringBitmap32();
     }
 
     async hasDocumentTreeMembership(id, treeNameOrId) {
@@ -1427,9 +1430,7 @@ class SynapsD extends EventEmitter {
         }
 
         const totalCount = result.size;
-        let ids = result.toArray();
-        if (offset > 0) { ids = ids.slice(offset); }
-        if (limit != null && limit >= 0) { ids = ids.slice(0, limit); }
+        const ids = bitmapPage(result, offset, limit != null && limit >= 0 ? limit : totalCount);
         if (idsOnly) {
             return { ids, count: ids.length, totalCount };
         }

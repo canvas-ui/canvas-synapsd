@@ -58,6 +58,19 @@ describe('searchByVector / getDocumentVector', () => {
         if (dbPath) { await fs.rm(dbPath, { recursive: true, force: true }); dbPath = null; }
     });
 
+    test('deleting before the image table opens cleans rows and ledgers before recycling', async () => {
+        await db.shutdown();
+        db = new SynapsD({ path: dbPath, backupOnOpen: false, backupOnClose: false, semantic: { spaces: IMG_SPACE } });
+        await db.start();
+        await db.delete(a);
+        await db.flushSearchIndex();
+        expect(await db.getDocumentVector(a, 'image')).toBeNull();
+        expect(await db.getDocumentVector(b, 'image')).not.toBeNull();
+        for (const key of [IMG_SPACE.image.seenKey, IMG_SPACE.image.bitmapKey]) {
+            expect((await db.getBitmap(key, { includeData: true })).ids).toEqual([b, c]);
+        }
+    });
+
     test('kNN order, distance floor, ids envelope', async () => {
         const res = await db.searchByVector(E1, {}, { idsOnly: true });
         expect(res.error).toBe(null);

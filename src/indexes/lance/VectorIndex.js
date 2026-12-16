@@ -1,13 +1,12 @@
 'use strict';
 
+import roaring from 'roaring';
 import fs from 'fs';
 import path from 'path';
 import debugInstance from 'debug';
 const debug = debugInstance('canvas:synapsd:vector-index');
 import * as lancedb from '@lancedb/lancedb';
 import { Schema, Field, Float64, Int32, Utf8, Float32, FixedSizeList } from 'apache-arrow';
-
-const { RRFReranker } = lancedb.rerankers;
 
 // Default version-retention window for optimize(): prune dataset versions older
 // than 1 day (Lance's own default is 7). Env-overridable in hours.
@@ -17,13 +16,8 @@ function defaultCleanupCutoff() {
 }
 
 /**
- * VectorIndex — dense + hybrid retrieval over chunk-level rows in a LanceDB
- * table (`vec_text`). One row per (docId, chunkId).
- *
- * Lexical (BM25 on chunkText) and dense (vector kNN) are fused natively by
- * LanceDB's RRF reranker in a single query — this is the hybrid half of the
- * MVP semantic stack; the document-wide FTS table in LanceIndex remains the
- * fts-only path for all abstractions.
+ * One dense table per embedding space with a row per document chunk.
+ * QueryEngine fuses document-level lexical results and dense rankings.
  *
  * Vectors are consumer/worker-provided floats. This class only stores and
  * searches them — it does not run the embedding model.
@@ -168,51 +162,6 @@ export default class VectorIndex {
         }
     }
 
-    /**
-     * Replace all chunk rows for a document.
-     * @param {number} docId
-     * @param {string} schema
-     * @param {string} updatedAt
-     * @param {{chunkId:number, text:string, vector:number[]}[]} chunks
-     * @param {{model?:string}} [opts] provenance override for this push
-     */
-    async upsertChunks(docId, schema, updatedAt, chunks, opts = {}) {
-        if (!this.#table || !docId || !Array.isArray(chunks)) { return; }
-
-        const model = typeof opts.model === 'string' && opts.model ? opts.model : this.#model;
-        const embeddedAt = new Date().toISOString();
-        const rows = chunks
-            .filter(c => Array.isArray(c.vector) && c.vector.length === this.#dim)
-            .map(c => ({
-                id: docId,
-                chunkId: c.chunkId,
-                schema: schema || '',
-                updatedAt: updatedAt || new Date().toISOString(),
-                chunkText: c.text || '',
-                vector: c.vector,
-                model,
-                dim: this.#dim,
-                embeddedAt,
-            }));
-
-        try {
-            await this.#table.delete(`id = ${docId}`);
-            if (rows.length > 0) { await this.#table.add(rows); }
-        } catch (e) {
-            // Not just noise: the doc silently loses its vectors until the next
-            // reconcile backfill — keep this visible outside DEBUG runs.
-            console.warn(`synapsd: vector upsert failed (table=${this.#tableName}, doc=${docId}): ${e.message}`);
-            return;
-        }
-
-        if (this.#bitmapIndex) {
-            try {
-                if (rows.length > 0) { await this.#bitmapIndex.tick(this.#vectorBitmapKey, docId); }
-                else { await this.#bitmapIndex.untick(this.#vectorBitmapKey, docId); }
-            } catch (_) { }
-        }
-    }
-
     /** Presence bitmap key: ids that have vector rows in this space. */
     get presenceKey() { return this.#vectorBitmapKey; }
 
@@ -233,14 +182,13 @@ export default class VectorIndex {
     }
 
     /**
-     * Queued-batch counterpart of upsertChunks/deleteMany: one predicate delete
-     * (only for docs the presence bitmap says may have rows) and one append.
+     * Replace chunks and remove explicitly deleted IDs regardless of ledger state.
      * Bitmap bookkeeping is returned for the caller to apply under the write lock.
      * @param {{upserts?: {docId:number, schema?:string, updatedAt?:string, chunks:object[], model?:string}[], deletes?: number[]}} batch
      * @returns {Promise<{ ok: boolean, tick: number[], untick: number[] }>}
      */
     async writeBatch({ upserts = [], deletes = [] } = {}) {
-        if (!this.#table) { return { ok: true, tick: [], untick: [] }; }
+        if (!this.#table) { return { ok: false, tick: [], untick: [] }; }
         const embeddedAt = new Date().toISOString();
         const byDoc = new Map();
         for (const u of upserts) {
@@ -250,7 +198,7 @@ export default class VectorIndex {
         const removed = deletes.map(Number).filter((id) => id && !byDoc.has(id));
         const candidates = [...byDoc.keys(), ...removed];
         let stale = candidates;
-        if (this.#bitmapIndex && candidates.length) {
+        if (this.#bitmapIndex && !removed.length && candidates.length) {
             try {
                 const present = await this.#bitmapIndex.getBitmap(this.#vectorBitmapKey, false);
                 stale = present ? candidates.filter((id) => present.has(id)) : candidates;
@@ -270,134 +218,50 @@ export default class VectorIndex {
         return { ok: true, tick, untick };
     }
 
-    // Returns true when vector rows are gone (or nothing to clean), false when the
-    // delete threw — callers gate doc-ID free-pool admission on this.
-    async deleteDoc(docId) {
-        if (!this.#table || !docId) { return true; }
-        try { await this.#table.delete(`id = ${docId}`); } catch (e) {
-            debug(`deleteDoc failed for ${docId}: ${e.message}`);
-            return false;
-        }
-        if (this.#bitmapIndex) {
-            try { await this.#bitmapIndex.untick(this.#vectorBitmapKey, docId); } catch (_) { }
-        }
-        return true;
-    }
-
-    async deleteMany(docIds) {
-        if (!this.#table) { return true; }
-        if (!Array.isArray(docIds) || docIds.length === 0) { return true; }
-        const ids = docIds.filter(id => id != null);
-        if (ids.length === 0) { return true; }
-        try { await this.#table.delete(`id IN (${ids.join(',')})`); } catch (e) {
-            debug(`deleteMany failed: ${e.message}`);
-            return false;
-        }
-        if (this.#bitmapIndex) {
-            try { await this.#bitmapIndex.untickMany([this.#vectorBitmapKey], ids); } catch (_) { }
-        }
+    async clear() {
+        if (!this.#table) { return false; }
+        await this.#table.delete('true');
         return true;
     }
 
     /** Pure dense kNN. Returns { pageIds, totalCount, error } deduped to docIds (best chunk wins). */
-    async vectorSearch(queryVector, candidateIds = [], opts = {}) {
-        await this.#readBarrier?.();
-        const { minDistance, maxDistance } = opts;
-        const hasFloor = minDistance != null || maxDistance != null;
-        return this.#search((q) => {
-            let vq = q.nearestTo(queryVector);
-            if (hasFloor) {
-                // Force cosine so the bound is interpretable ([0,2], 0 = identical)
-                // regardless of the index's build metric, then drop neighbours
-                // outside [min,max]. Prunes "nearest but irrelevant" kNN hits before
-                // fusion — a query with nothing close contributes nothing from the
-                // dense side instead of its top-K garbage.
-                vq = vq.distanceType('cosine').distanceRange(minDistance ?? undefined, maxDistance ?? undefined);
-            }
-            return vq;
-        }, candidateIds, opts, 'vector');
-    }
-
-    /**
-     * Hybrid: dense kNN + BM25 on chunkText, fused by RRF. NOTE: the active search
-     * path (index.js rank()) does NOT use this — it fuses doc-level FTS with dense
-     * kNN instead — and the chunkText BM25 index is no longer built (see
-     * #dropChunkTextIndex). Kept for API completeness; degrades to pure dense
-     * search when the chunkText index is absent.
-     */
-    async hybridSearch(queryVector, queryText, candidateIds = [], opts = {}) {
+    async vectorSearch(queryVector, scope = null, opts = {}) {
         await this.#readBarrier?.();
         if (!this.#table) { return { pageIds: [], totalCount: 0, error: 'VectorIndex not ready' }; }
-
-        // RRFReranker.create() is async (builds the native reranker). With no
-        // usable query text, fall back to pure dense search.
-        const text = typeof queryText === 'string' ? queryText.trim() : '';
-        if (!text) { return this.vectorSearch(queryVector, candidateIds, opts); }
-
-        let reranker;
-        try {
-            reranker = await RRFReranker.create();
-        } catch (e) {
-            debug(`hybridSearch: reranker init failed, falling back to vector: ${e.message}`);
-            return this.vectorSearch(queryVector, candidateIds, opts);
-        }
-
-        try {
-            return await this.#search(
-                q => q.nearestTo(queryVector).fullTextSearch(text, { columns: ['chunkText'] }).rerank(reranker),
-                candidateIds,
-                opts,
-                'hybrid',
-            );
-        } catch (e) {
-            // No chunkText FTS index (dropped) → fullTextSearch errors; fall back.
-            debug(`hybridSearch: chunk BM25 unavailable, falling back to vector: ${e.message}`);
-            return this.vectorSearch(queryVector, candidateIds, opts);
-        }
-    }
-
-    async #search(buildQuery, candidateIds, opts, label) {
-        if (!this.#table) { return { pageIds: [], totalCount: 0, error: 'VectorIndex not ready' }; }
-
         const limit = Math.max(1, Number(opts.limit ?? 50));
         const offset = Math.max(0, Number(opts.offset ?? 0));
-        const candidateSet = candidateIds.length > 0 ? new Set(candidateIds) : null;
-
-        // Chunks expand the result space; overfetch so dedup-to-doc + filtering
-        // + pagination still fills a page.
-        const fetchLimit = ((limit + offset) * 8) + 200;
-
-        let rows;
+        const depth = limit + offset;
+        const fetchLimit = depth * 8 + 200;
+        const best = [];
+        let totalCount = 0;
         try {
-            let q = buildQuery(this.#table.query());
-            if (candidateSet) {
-                // Push the candidate filter down to LanceDB to prune before ranking.
-                q = q.where(`id IN (${Array.from(candidateSet).join(',')})`);
+            // Lance accepts SQL predicates, not Roaring masks. Restrict each
+            // scan before kNN and merge disjoint partitions by cosine distance.
+            for (const predicate of scopePredicates(scope)) {
+                let query = this.#table.query().nearestTo(queryVector).distanceType('cosine');
+                if (opts.minDistance != null || opts.maxDistance != null) {
+                    query = query.distanceRange(opts.minDistance ?? undefined, opts.maxDistance ?? undefined);
+                }
+                if (predicate) { query = query.where(predicate); }
+                const seen = new roaring.RoaringBitmap32();
+                for await (const batch of query.select(['id', '_distance']).limit(fetchLimit)) {
+                    for (const row of batch) {
+                        const id = Number(row.id);
+                        if (seen.has(id) || (scope && !scope.has(id))) { continue; }
+                        seen.add(id);
+                        if (seen.size <= depth) { best.push({ id, distance: row._distance }); }
+                    }
+                }
+                totalCount += seen.size;
+                best.sort((a, b) => a.distance - b.distance || a.id - b.id);
+                if (best.length > depth) { best.length = depth; }
             }
-            rows = await q.select(['id']).limit(fetchLimit).toArray();
         } catch (e) {
-            console.warn(`synapsd: ${label} search failed (table=${this.#tableName}): ${e.message}`);
+            console.warn(`synapsd: vector search failed (table=${this.#tableName}): ${e.message}`);
             return { pageIds: [], totalCount: 0, error: e.message };
         }
-
-        // Rows arrive ranked; keep first (best) occurrence per docId. `_distance`
-        // is auto-included by LanceDB even under select(['id']); capture it when
-        // asked (opts.withDistances) so callers can surface it for threshold
-        // calibration.
-        const seen = new Set();
-        const rankedIds = [];
-        const distances = opts.withDistances ? {} : null;
-        for (const r of rows) {
-            const id = Number(r.id);
-            if (seen.has(id)) { continue; }
-            if (candidateSet && !candidateSet.has(id)) { continue; }
-            seen.add(id);
-            rankedIds.push(id);
-            if (distances && distances[id] === undefined) { distances[id] = r._distance; }
-        }
-
-        const totalCount = rankedIds.length;
-        const pageIds = rankedIds.slice(offset, offset + limit);
+        const pageIds = best.slice(offset).map(row => row.id);
+        const distances = opts.withDistances ? Object.fromEntries(best.map(row => [row.id, row.distance])) : null;
         return { pageIds, totalCount, error: null, distances };
     }
 
@@ -497,13 +361,7 @@ export default class VectorIndex {
         }
     }
 
-    // Drop the (dead) chunkText BM25 index if a prior version built one. The active
-    // search path fuses DOCUMENT-level FTS (index.js rank()) with dense kNN, never
-    // chunk-level BM25 (hybridSearch is uncalled). Worse, LanceDB's optimize()
-    // incremental FTS-index merge throws on this index ("No field named chunktext"),
-    // which aborts optimize() BEFORE it prunes old versions — so keeping it both
-    // wasted build time/disk and defeated compaction's version cleanup. Best-effort;
-    // hybridSearch degrades to pure dense search when the index is absent.
+    // Document-level BM25 owns lexical search. A chunk index interferes with compaction.
     async #dropChunkTextIndex() {
         if (!this.#table) { return; }
         try {
@@ -519,4 +377,19 @@ export default class VectorIndex {
         // Remove the stale signature file left by the previous ensure logic.
         try { await fs.promises.unlink(path.join(this.#rootPath, `.${this.#tableName}-fts-signature`)); } catch (_) { /* absent */ }
     }
+}
+
+// Collapse dense scopes to one range. Bound SQL text even for sparse scopes.
+function* scopePredicates(scope) {
+    if (!scope) { yield null; return; }
+    if (scope.isEmpty) { return; }
+    const lo = scope.minimum();
+    const hi = scope.maximum();
+    if (hi - lo + 1 === scope.size) { yield `id BETWEEN ${lo} AND ${hi}`; return; }
+    let ids = '';
+    for (const id of scope) {
+        ids += (ids ? ',' : '') + id;
+        if (ids.length >= 32768) { yield `id IN (${ids})`; ids = ''; }
+    }
+    if (ids) { yield `id IN (${ids})`; }
 }

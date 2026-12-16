@@ -32,10 +32,12 @@ const debug = debugInstance('canvas:synapsd:search-queue');
  * write lock may await the lane (enqueue methods never await).
  */
 export default class SearchWriteQueue {
+    #getDocument;
     #getLance; #vectors; #bitmapIndex; #writes;
     #delayMs; #maxBatch; #readWaitMs; #highWater;
     #fts = new Map();      // id -> { doc } | { delete: true }
-    #vec = new Map();      // space -> Map(id -> { upsert } | { delete: true })
+    #invalidated = new Set();
+    #vec = new Map();      // space -> Map(id -> { upsert })
     #waiters = [];         // { ids:Set<number>, resolve } — delete completion
     #embedWaiters = [];    // { space, id, resolve } — embedding stored
     #lane = Promise.resolve();
@@ -44,7 +46,8 @@ export default class SearchWriteQueue {
     #accepting = true;
     #reads = new AsyncLocalStorage();
 
-    constructor({ getLance, vectors, bitmapIndex, writes, delayMs = 250, maxBatch = 500, readWaitMs = 1500, highWater = 2000 }) {
+    constructor({ getDocument, getLance, vectors, bitmapIndex, writes, delayMs = 250, maxBatch = 500, readWaitMs = 1500, highWater = 2000 }) {
+        this.#getDocument = getDocument;
         this.#getLance = getLance;
         this.#vectors = vectors;
         this.#bitmapIndex = bitmapIndex;
@@ -56,7 +59,7 @@ export default class SearchWriteQueue {
     }
 
     get pending() {
-        let n = this.#fts.size;
+        let n = this.#fts.size + this.#invalidated.size;
         for (const m of this.#vec.values()) { n += m.size; }
         return n;
     }
@@ -74,6 +77,16 @@ export default class SearchWriteQueue {
         this.#schedule();
     }
 
+    // Clear every model generation before accepting the next revision.
+    invalidateVectors(ids) {
+        if (!this.#accepting) { return; }
+        for (const id of ids) {
+            this.#invalidated.add(id);
+            for (const entries of this.#vec.values()) { entries.delete(id); }
+        }
+        this.#schedule();
+    }
+
     /**
      * Remove documents' FTS + vector rows. Resolves true once they are gone
      * (false if a Lance delete failed) — the gate for recycling their ids.
@@ -84,9 +97,7 @@ export default class SearchWriteQueue {
         if (!this.#accepting) { return Promise.resolve(false); }
         for (const id of list) {
             this.#fts.set(id, { delete: true });
-            for (const space of this.#vectors.openedNames()) { this.#space(space).set(id, { delete: true }); }
-            // A pending embedding for a doc being deleted must not land after it.
-            for (const m of this.#vec.values()) { if (m.get(id) && !m.get(id).delete) { m.set(id, { delete: true }); } }
+            for (const entries of this.#vec.values()) { entries.delete(id); }
         }
         const done = new Promise((resolve) => this.#waiters.push({ ids: new Set(list), resolve }));
         this.#schedule();
@@ -105,10 +116,18 @@ export default class SearchWriteQueue {
         const id = Number(docId);
         if (!id || !this.#accepting) { return Promise.resolve(false); }
         if (this.#fts.get(id)?.delete) { return Promise.resolve(false); }
-        this.#space(space).set(id, { upsert: { docId: id, schema, updatedAt, chunks: Array.isArray(chunks) ? chunks : [], model: opts.model } });
+        const upsert = { docId: id, schema, updatedAt, chunks, model: opts.model, revision: opts.revision };
+        if (!this.#current(upsert)) { return Promise.resolve(false); }
+        this.#space(space).set(id, { upsert });
         const done = new Promise((resolve) => this.#embedWaiters.push({ space, id, resolve }));
         this.#schedule();
         return this.pending > this.#highWater ? done : Promise.resolve(true);
+    }
+
+    #current({ docId, revision }) {
+        const row = this.#getDocument(docId);
+        if (!row || !revision) { return !!row; }
+        return row.version === revision.version && row.createdAt === revision.createdAt;
     }
 
     // ── Lane ─────────────────────────────────────────────────────────────────
@@ -156,7 +175,7 @@ export default class SearchWriteQueue {
     }
 
     async #settle() {
-        if (this.pending === 0) { return; }
+        if (this.pending === 0 && !this.#flushQueued) { return; }
         let timer;
         const cap = new Promise((resolve) => { timer = setTimeout(resolve, this.#readWaitMs); });
         try {
@@ -179,9 +198,9 @@ export default class SearchWriteQueue {
     }
 
     #schedule() {
-        if (this.pending >= this.#maxBatch) { void this.flush(); return; }
+        if (this.pending >= this.#maxBatch) { void this.flush().catch(e => debug(`batch failed: ${e.message}`)); return; }
         if (this.#timer || this.#flushQueued) { return; }
-        this.#timer = setTimeout(() => { this.#timer = null; void this.flush(); }, this.#delayMs);
+        this.#timer = setTimeout(() => { this.#timer = null; void this.flush().catch(e => debug(`batch failed: ${e.message}`)); }, this.#delayMs);
         this.#timer.unref?.();
     }
 
@@ -201,53 +220,81 @@ export default class SearchWriteQueue {
             const vec = this.#vec; this.#vec = new Map();
             const waiters = this.#waiters; this.#waiters = [];
             const embedWaiters = this.#embedWaiters; this.#embedWaiters = [];
-            await this.#writeBatch(fts, vec, waiters, embedWaiters);
+            const invalidated = this.#invalidated; this.#invalidated = new Set();
+            try {
+                await this.#writeBatch(fts, vec, waiters, embedWaiters, invalidated);
+            } catch (e) {
+                for (const waiter of [...waiters, ...embedWaiters]) { waiter.resolve(false); }
+                throw e;
+            }
         }
     }
 
-    async #writeBatch(fts, vec, waiters, embedWaiters) {
+    async #writeBatch(fts, vec, waiters, embedWaiters, invalidated) {
         const failed = new Set(); // ids whose delete did not complete
         const bitmapOps = [];     // [op, key, ids]
-        const seen = new Map();   // seenKey -> ids
+        const seen = new Map();   // seenKey -> embedding jobs
 
         const lance = this.#getLance();
-        if (fts.size && lance) {
+        if (fts.size) {
             const upserts = []; const deletes = [];
             for (const [id, entry] of fts) { if (entry.delete) { deletes.push(id); } else { upserts.push(entry.doc); } }
-            const res = await lance.writeBatch({ upserts, deletes });
-            if (res.ok) {
+            const res = await lance?.writeBatch({ upserts, deletes });
+            if (res?.ok) {
                 bitmapOps.push(['tick', lance.presenceKey, res.tick], ['untick', lance.presenceKey, res.untick]);
             } else {
                 deletes.forEach((id) => failed.add(id));
             }
+            for (const id of deletes) { invalidated.add(id); }
+        }
+        if (invalidated.size) {
+            const ids = [...invalidated];
+            try {
+                const keys = await this.#vectors.purgeDocuments(ids);
+                for (const key of keys) { bitmapOps.push(['untick', key, ids]); }
+            } catch (e) {
+                debug(`vector cleanup failed: ${e.message}`);
+                ids.forEach(id => failed.add(id));
+            }
         }
 
-        const stored = new Set(); // `${space}:${id}` written
+        const stored = new Set();
         for (const [space, entries] of vec) {
             const vi = await this.#vectors.get(space);
-            const upserts = []; const deletes = [];
-            for (const [id, entry] of entries) { if (entry.delete) { deletes.push(id); } else { upserts.push(entry.upsert); } }
-            if (!vi) { deletes.forEach((id) => failed.add(id)); continue; }
-            const res = await vi.writeBatch({ upserts, deletes });
-            if (!res.ok) { deletes.forEach((id) => failed.add(id)); continue; }
+            if (!vi) { continue; }
+            const upserts = [];
+            for (const { upsert } of entries.values()) {
+                if (this.#current(upsert) && Array.isArray(upsert.chunks)
+                    && upsert.chunks.every(c => Array.isArray(c?.vector) && c.vector.length === vi.dim)) {
+                    upserts.push(upsert);
+                }
+            }
+            if (!upserts.length) { continue; }
+            const res = await vi.writeBatch({ upserts, deletes: [] });
+            if (!res.ok) { continue; }
             bitmapOps.push(['tick', vi.presenceKey, res.tick], ['untick', vi.presenceKey, res.untick]);
             // Every processed embedding (even 0 chunks — a deliberate skip) is
             // marked seen, or reconcile re-fetches it forever.
             const seenKey = this.#vectors.seenKey(space);
             for (const u of upserts) { stored.add(`${space}:${u.docId}`); }
-            if (upserts.length) { seen.set(seenKey, [...(seen.get(seenKey) || []), ...upserts.map((u) => u.docId)]); }
+            if (upserts.length) { seen.set(seenKey, [...(seen.get(seenKey) || []), ...upserts]); }
         }
-        for (const [key, ids] of seen) { bitmapOps.push(['tick', key, ids]); }
 
         const applicable = bitmapOps.filter(([, key, ids]) => key && ids.length);
-        if (applicable.length) {
+        if (applicable.length || seen.size) {
             try {
                 await this.#writes.withWriteLock(async () => {
+                    for (const [key, jobs] of seen) {
+                        const ids = jobs.filter(job => this.#current(job)).map(job => job.docId);
+                        if (ids.length) { applicable.push(['tick', key, ids]); }
+                    }
                     for (const [op, key, ids] of applicable) {
-                        try { await this.#bitmapIndex[op](key, ids); } catch (e) { debug(`bitmap ${op} ${key} failed: ${e.message}`); }
+                        await this.#bitmapIndex[op](key, ids);
                     }
                 });
             } catch (e) {
+                for (const waiter of waiters) { for (const id of waiter.ids) { failed.add(id); } }
+                stored.clear();
                 debug(`bitmap bookkeeping skipped: ${e.message}`);
             }
         }

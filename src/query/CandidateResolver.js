@@ -246,7 +246,7 @@ export default class CandidateResolver {
                     ? this.#getEdges().incoming(anchor, f.p)
                     : this.#getEdges().outgoing(anchor, f.p);
                 // Drain promptly — a live iterator pins an LMDB read txn.
-                bitmap.orInPlace(new RoaringBitmap32([...iterator]));
+                for (const id of iterator) { bitmap.add(id); }
             }
             return bitmap;
         });
@@ -535,13 +535,8 @@ export default class CandidateResolver {
             const bm = await this.#bitmapIndex.getBitmap(this.#getLiveDocumentsBitmap().key, false);
             if (bm) { return new RoaringBitmap32(bm); }
         }
-        const ids = [];
-        for await (const { key } of this.#documents.getRange()) {
-            const id = Number(key);
-            if (Number.isInteger(id) && id > 0) {
-                ids.push(id);
-            }
-        }
-        return new RoaringBitmap32(ids);
+        const ids = new RoaringBitmap32();
+        for await (const key of this.#documents.getKeys()) { ids.add(Number(key)); }
+        return ids;
     }
 }

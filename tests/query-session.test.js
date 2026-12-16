@@ -11,6 +11,16 @@ const NOTE = (title, extra = {}) => ({ schema: 'data/schema/note', data: { title
 const sorted = (a) => [...a].sort((x, y) => x - y);
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms)); // let debounced recompute fire
 
+test('session materialization preserves the configured text ceiling across snapshots', async () => {
+    const db = { on() {}, off() {}, rank: async (_scope, _match, options) => options };
+    const session = new QuerySession(db, { maxDistance: 0.35 });
+    const copy = await QuerySession.rehydrate(db, session.serialize());
+    for (const s of [session, copy]) {
+        expect(await s.materialize('kitchen', { mode: 'hybrid' })).toMatchObject({ maxDistance: 0.35 });
+        s.close();
+    }
+});
+
 describe('QuerySession', () => {
     let rootPath;
     let db;
@@ -21,7 +31,6 @@ describe('QuerySession', () => {
         const LanceIndex = (await import('../src/indexes/lance/index.js')).default;
         LanceIndex.prototype.initialize = async function () {};
         LanceIndex.prototype.backfill = async function () {};
-        LanceIndex.prototype.addMany = async function () {};
         db = new Db({ path: rootPath, backupOnOpen: false, backupOnClose: false });
         await db.start();
     });

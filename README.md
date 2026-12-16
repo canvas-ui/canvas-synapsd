@@ -1121,7 +1121,7 @@ A namespace must never also be a key: `listBitmaps()` range-scans `prefix + '/'`
 The `image` space is shared between images and text: photos are embedded from bytes, and at query time the text query is embedded by the same encoder family into the same space. Two defaults follow from that:
 
 - **Exact kNN, no ANN index.** Lance's quantized ANN indexes train on the stored (image) distribution; a text query vector lands outside it and comes back with wildly inflated distances that the relevance floor then rejects wholesale: silent zero results.
-- **A cosine-distance floor** (`imageMaxDistance`, default `0.945`, calibrated against SigLIP base fp32) keeps unrelated photos out of every search, since image kNN returns its top-K for *any* query.
+- **Calibrate image relevance per model.** Start at `imageMaxDistance: 0.74` for `Xenova/clip-vit-base-patch32` and `0.945` for SigLIP base. Measure positive and unrelated queries on your own corpus with `debug: true`. The relative window keeps hits within `0.035` of the best distance, subject to the ceiling. Explicit workspace overrides survive model changes.
 
 ### Config and introspection
 
@@ -1144,8 +1144,8 @@ const db = new SynapsD({
 | `embedQuery` | `null` | Injected query embedder `(text, space) => vector`; absent → FTS fallback |
 | `embeddableSchemas` | `['data/schema/note']` | Default candidate schemas for the unembedded-gap ledger |
 | `spaces` | text + image (above) | Per-space `{ table, model, dim, bitmapKey, seenKey, annIndex }` |
-| `imageMaxDistance` | `0.945` | Cosine floor for the image kNN leg. Calibrated against **SigLIP base fp32**: the figure is model-specific and must be re-measured for a different image encoder (use `debug: true`). `CANVAS_IMAGE_MAX_DISTANCE` env override; `null`/`0` = no floor |
-| `searchWeights` | `{ fts: 2, dense: 1, image: 2 }` | Hybrid RRF fusion weights. FTS outweighs dense because text kNN has no relevance floor; image ties FTS because it *is* floored |
+| `imageMaxDistance` | `0.74` for Xenova CLIP ViT-B/32, `0.945` otherwise | Model-specific cosine distance ceiling. Recalibrate with each encoder. `CANVAS_IMAGE_MAX_DISTANCE` overrides workspace tuning. Use `null` or `0` to disable the ceiling. |
+| `searchWeights` | `{ fts: 2, dense: 1, image: 2 }` | Hybrid RRF fusion weights. Canvas Server applies a default text cosine distance ceiling of 0.35 to REST and WebSocket session queries. |
 
 `setSearchTuning({ imageMaxDistance, searchWeights })` adjusts these at runtime. `await db.getStats()` returns a `.semantic` block for diagnostics UIs. Per-space helpers: `setVectorSpaces()`, `listVectorTables()`, `dropVectorTable()`, `clearSpace()`, `optimizeVectors()`.
 
@@ -1646,7 +1646,7 @@ Legacy method names like `findDocuments`, `ftsQuery`, and `insertDocument` are n
 | `getStats()` | Async stats including FTS and dense-vector internals |
 | `setSearchTuning(tuning)` | `{ imageMaxDistance, searchWeights }` at runtime |
 | `storeDocumentEmbeddings(docId, schema, updatedAt, chunks, opts?)` | Externally-computed vectors; `opts = { space }` |
-| `getUnembeddedDocIds(space?, schemas?)` | Embedding work-ledger; pure bitmap read, restart-safe |
+| `getUnembeddedDocIds(space?, schemas?, { scope, after, limit })` | Embedding work-ledger; pure bitmap read, restart-safe |
 | `rebuildL3(opts?)` | Umbrella L3 rebuild (see **Schema version and rebuild**) |
 | `reindexCrudTimelines(opts?)` | `{ scanned, created, updated }` |
 | `reindexSearchIndex(opts?)` | Backfill or rebuild FTS, idempotent |

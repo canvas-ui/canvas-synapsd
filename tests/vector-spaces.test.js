@@ -29,6 +29,29 @@ describe('vector space facade contracts', () => {
         if (rootPath) { await fs.rm(rootPath, { recursive: true, force: true }); }
     });
 
+    test('deletion also purges an inactive model before rollback', async () => {
+        const id = await db.put({ schema, data: { title: 'Alpha', content: 'alpha' } });
+        await db.storeDocumentEmbeddings(id, schema, new Date().toISOString(), [{ chunkId: 0, vector }]);
+        await db.setVectorSpaces(spaces('model-b'));
+        await db.delete(id);
+        await db.flushSearchIndex();
+        await db.setVectorSpaces(spaces('model-a'));
+        expect(await db.getDocumentVector(id, 'text')).toBeNull();
+    });
+
+    test('model defaults follow changes without overriding user tuning', async () => {
+        const image = model => ({ ...spaces('model-a'), image: { model, dim: 4, annIndex: false } });
+        await db.setVectorSpaces(image('Xenova/clip-vit-base-patch32'));
+        expect((await db.getStats()).semantic).toMatchObject({
+            imageMaxDistance: 0.74, imageRelativeMargin: 0.035, searchWeights: { image: 2 },
+        });
+        await db.setVectorSpaces(image('Xenova/siglip-base-patch16-224'));
+        expect((await db.getStats()).semantic.imageMaxDistance).toBe(0.945);
+        db.setSearchTuning({ imageMaxDistance: 0.71 });
+        await db.setVectorSpaces(image('Xenova/clip-vit-base-patch32'));
+        expect((await db.getStats()).semantic.imageMaxDistance).toBe(0.71);
+    });
+
     test('model swaps update search and stats while preserving each model ledger and table', async () => {
         const id = await db.put({ schema, data: { title: 'Alpha', content: 'alpha' } });
         await db.storeDocumentEmbeddings(id, schema, new Date().toISOString(), [{ chunkId: 0, text: 'alpha', vector }]);

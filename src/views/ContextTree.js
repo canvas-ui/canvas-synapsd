@@ -1,6 +1,7 @@
 'use strict';
 
 // Utils
+import roaring from 'roaring';
 import EventEmitter from 'eventemitter2';
 import debugInstance from 'debug';
 const debug = debugInstance('canvas:synapsd:context-tree');
@@ -366,7 +367,7 @@ class ContextTree extends EventEmitter {
         if (!source || source.size === 0) { return; }
         const sourceKey = this.#bitmapCollection.makeKey(sourceId);
         const keys = targetIds.map((id) => this.#bitmapCollection.makeKey(id)).filter((key) => key !== sourceKey);
-        if (keys.length) { await synapses[action](source.toArray(), keys); }
+        if (keys.length) { await synapses[action](source, keys); }
     }
 
     async mergeLayer(layerId, layerArray) {
@@ -1281,11 +1282,15 @@ class ContextTree extends EventEmitter {
      * Native bitmaps and their composition remain inside SynapsD.
      */
     async memberIds(path = '/') {
+        return (await this.membershipBitmap(path)).toArray();
+    }
+
+    async membershipBitmap(path) {
         const nodes = this.#getNodesForPath(this.#normalizePath(path));
-        if (nodes.at(-1).payload?.type === 'canvas') { return []; }
+        if (nodes.at(-1).payload?.type === 'canvas') { return new roaring.RoaringBitmap32(); }
         const layers = nodes.slice(1).filter(node => node.payload?.type !== 'canvas').map(node => node.id);
         if (!layers.length) { layers.push(this.rootLayer.id); }
-        return (await this.#bitmapCollection.AND(layers)).toArray();
+        return this.#bitmapCollection.AND(layers);
     }
 
     /**

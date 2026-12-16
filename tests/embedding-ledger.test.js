@@ -64,6 +64,28 @@ describe('embedding ledger (store-only synapsd)', () => {
         expect(stats.semantic.vector.embeddedDocs).toBe(0);
     });
 
+    test('a stale response cannot mark a newer revision as embedded', async () => {
+        const id = await db.put(NOTE('gamma'));
+        const { version, createdAt, updatedAt } = await db.get(id);
+        const store = () => db.storeDocumentEmbeddings(id, NOTE_SCHEMAS[0], updatedAt,
+            [{ chunkId: 0, vector: fakeVec(1) }], { revision: { version, createdAt } });
+        expect(await store()).toBe(true);
+        await db.put({ ...NOTE('changed'), id });
+        expect(await store()).toBe(false);
+        expect(await db.getUnembeddedDocIds()).toEqual([id]);
+        expect(await db.getDocumentVector(id, 'text')).toBeNull();
+    });
+
+    test('scoped reconciliation advances by ID even when the gap shrinks', async () => {
+        const a = await db.put(NOTE('first'), { context: { path: '/A' } });
+        await db.put(NOTE('other'), { context: { path: '/B' } });
+        const b = await db.put(NOTE('last'), { context: { path: '/A' } });
+        const page = after => db.getUnembeddedDocIds('text', NOTE_SCHEMAS, { scope: 'ctx://A', after, limit: 1 });
+        expect(await page(0)).toEqual([a]);
+        await db.storeDocumentEmbeddings(a, NOTE_SCHEMAS[0], new Date().toISOString(), []);
+        expect(await page(a)).toEqual([b]);
+    });
+
     test('content update drops a doc back into the gap', async () => {
         const id = await db.put(NOTE('gamma'));
         await db.storeDocumentEmbeddings(id, 'data/schema/note', new Date().toISOString(),

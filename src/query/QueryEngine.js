@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { RoaringBitmap32 } = require('roaring');
 
+import { bitmapPage, bitmapBatches } from '../indexes/bitmaps/pages.js';
 import debugInstance from 'debug';
 import { ArgumentError } from '../utils/errors.js';
 import { parseSpec } from '../utils/spec.js';
@@ -71,29 +72,28 @@ export default class QueryEngine {
             if (sortTimeline && this.#getTimelineIndex()) {
                 const base = bitmap === null ? await this.#candidates.allDocumentsBitmap() : bitmap;
                 if (base.isEmpty) { return this.#emptyResult(); }
-                const keyMap = await this.#getTimelineIndex().getSortKeys(sortTimeline, base);
-                // Content listings use creation time when no content date exists,
-                // without changing the indexed timeline or its filter semantics.
-                if (sortTimeline === 'content') {
-                    const missingContent = new RoaringBitmap32([...base].filter(id => !keyMap.has(id)));
-                    if (!missingContent.isEmpty) {
-                        const createdKeys = await this.#getTimelineIndex().getSortKeys('crud:created', missingContent);
-                        for (const [id, key] of createdKeys) { keyMap.set(id, key); }
+                const totalCount = base.size;
+                const end = limit ? offset + limit : totalCount;
+                const compare = (a, b) => {
+                    if (a.key == null && b.key != null) { return 1; }
+                    if (b.key == null && a.key != null) { return -1; }
+                    const order = a.key < b.key ? -1 : a.key > b.key ? 1 : a.id - b.id;
+                    return descending ? -order : order;
+                };
+                // Keep only the best page prefix and one batch of decoded BSI values.
+                const head = [];
+                for (const batch of bitmapBatches(base)) {
+                    const scope = new RoaringBitmap32(batch);
+                    const keys = await this.#getTimelineIndex().getSortKeys(sortTimeline, scope);
+                    if (sortTimeline === 'content' && keys.size < batch.length) {
+                        scope.removeMany([...keys.keys()]);
+                        const fallback = await this.#getTimelineIndex().getSortKeys('crud:created', scope);
+                        for (const [id, key] of fallback) { keys.set(id, key); }
                     }
+                    for (const id of batch) { head.push({ id, key: keys.get(id) }); }
+                    if (head.length > end) { head.sort(compare); head.length = end; }
                 }
-                const keyed = [];
-                const missing = [];
-                for (const id of base) { (keyMap.has(id) ? keyed : missing).push(id); }
-                keyed.sort((a, b) => {
-                    const d = keyMap.get(a) - keyMap.get(b);
-                    return d < 0n ? -1 : d > 0n ? 1 : a - b;
-                });
-                if (descending) { keyed.reverse(); missing.reverse(); }
-                // Docs without a value on the timeline are unsortable — they
-                // always trail (in id order) rather than polluting the sequence.
-                const ids = keyed.concat(missing);
-                const totalCount = ids.length;
-                const slicedIds = limit === 0 ? ids : ids.slice(offset, offset + limit);
+                const slicedIds = head.sort(compare).slice(offset).map(row => row.id);
                 if (idsOnly) { return idResult(slicedIds, totalCount); }
                 const docs = await this.#documents.getMany(slicedIds);
                 const resultArray = parseDocuments ? safeParseDocuments(docs) : docs;
@@ -124,11 +124,8 @@ export default class QueryEngine {
                 return resultArray;
             }
 
-            const ids = bitmap.toArray();
-            if (ids.length === 0) { return this.#emptyResult(); }
-            if (descending) { ids.reverse(); }
-            const totalCount = ids.length;
-            const slicedIds = limit === 0 ? ids : ids.slice(offset, offset + limit);
+            const totalCount = bitmap.size;
+            const slicedIds = bitmapPage(bitmap, offset, limit || totalCount, descending);
             if (idsOnly) { return idResult(slicedIds, totalCount); }
             const docs = await this.#documents.getMany(slicedIds);
             const resultArray = parseDocuments ? safeParseDocuments(docs) : docs;
@@ -147,8 +144,7 @@ export default class QueryEngine {
         const queryString = desc.text;
 
         if (bitmap !== null && bitmap.isEmpty) { return this.#emptyResult(); }
-        const scopedIds = bitmap ? bitmap.toArray() : [];
-        const { pageIds, totalCount, error } = await this.#rankIds(scopedIds, desc, options);
+        const { pageIds, totalCount, error } = await this.#rankIds(bitmap, desc, options);
         if (options.countOnly === true) { return idResult([], totalCount, error); }
         if (idsOnly) { return idResult(pageIds, totalCount, error); }
 
@@ -166,7 +162,7 @@ export default class QueryEngine {
             // cluster with no boundary in it. The match/noise transition is
             // usually further down — ask for more when you are picking a floor.
             const debugLimit = Math.min(Math.max(Number(options.debugLimit) || 25, 1), 500);
-            try { result.debug = { imageDistances: await this.#imageDistances(queryString, scopedIds, debugLimit) }; }
+            try { result.debug = { imageDistances: await this.#imageDistances(queryString, bitmap, debugLimit) }; }
             catch (e) { result.debug = { imageDistances: [], error: e.message }; }
         }
         return result;
@@ -252,7 +248,6 @@ export default class QueryEngine {
         // Structured scope → candidate ids pushed down into the Lance scan.
         const scope = await this.#scopedCandidates(spec && Object.keys(spec).length ? parseSpec(spec) : null, options.scope);
         if (scope && scope.isEmpty) { return this.#emptyResult(); }
-        const scopedIds = scope ? scope.toArray() : [];
 
         const limit = Math.max(1, Number(options.limit ?? 25));
         const offset = Math.max(0, Number(options.offset ?? 0));
@@ -264,7 +259,7 @@ export default class QueryEngine {
 
         // Overfetch by the exclusion count so a filtered self-match (similarTo)
         // still fills the page.
-        const res = await vi.vectorSearch(queryVector, scopedIds, {
+        const res = await vi.vectorSearch(queryVector, scope, {
             limit: limit + excludeIds.size,
             offset,
             minDistance,
@@ -332,9 +327,7 @@ export default class QueryEngine {
             return empty;
         }
 
-        // Fold all but the last query into a scope bitmap. Intermediate steps need
-        // the FULL matching id set (not a page), so request a large internal limit;
-        // scoped fts fetches every candidate, so the AND is exact for query 2+.
+        // Each intermediate query returns its membership bitmap before pagination.
         const scope = await this.#foldQueryScope(texts.slice(0, -1), base, options);
         if (scope && scope.isEmpty) { return this.#emptyResult(); }
 
@@ -391,18 +384,16 @@ export default class QueryEngine {
             if (scope && scope.isEmpty) { return { bitmap: scope, rankedIds: [], error: null }; }
 
             const last = texts[texts.length - 1];
-            const scopeIds = scope ? scope.toArray() : [];
             const relative = texts.length > 1;
             // Membership (full match set of the last stage) and ranking (its head)
             // in parallel — same stage, two views.
-            const [memberIds, ranked] = await Promise.all([
+            const [bitmap, ranked] = await Promise.all([
                 // Same rule as the fold: FTS may return everything it matches, the
                 // kNN side must stay bounded or a line's membership becomes the
                 // whole photo library.
-                this.#queryMatchSet(last, scopeIds, 1_000_000, { relativeImageFloor: relative, imageDepth: FUSE_DEPTH, match: options.match }),
-                this.#rankIds(scopeIds, last, { mode: options.mode, match: options.match, minDistance: options.minDistance, maxDistance: options.maxDistance, limit: FUSE_DEPTH, offset: 0, imageRelativeFloor: relative }),
+                this.#queryMatchSet(last, scope, { relativeImageFloor: relative, imageDepth: FUSE_DEPTH, match: options.match }),
+                this.#rankIds(scope, last, { mode: options.mode, match: options.match, minDistance: options.minDistance, maxDistance: options.maxDistance, limit: FUSE_DEPTH, offset: 0, imageRelativeFloor: relative }),
             ]);
-            const bitmap = new RoaringBitmap32(memberIds);
             return { bitmap, rankedIds: (ranked.pageIds || []).filter((id) => bitmap.has(id)), error: ranked.error };
         }));
 
@@ -439,17 +430,20 @@ export default class QueryEngine {
         // restricted to the combined member set; members past every line's
         // ranking depth trail in id order (still reachable by paging).
         const fused = this.#rrfMerge(evaluated.map((l) => l.rankedIds)).filter((id) => members.has(id));
-        const inFused = new Set(fused);
-        const orderedIds = fused.concat(members.toArray().filter((id) => !inFused.has(id)));
-
+        const totalCount = members.size;
+        members.removeMany(fused);
         const limit = Number.isFinite(options.limit) ? Math.max(0, Number(options.limit)) : 50;
         const offset = Math.max(0, Number.isFinite(options.offset) ? Number(options.offset) : (options.page > 0 ? (options.page - 1) * (limit || 100) : 0));
-        const pageIds = limit === 0 ? orderedIds : orderedIds.slice(offset, offset + limit);
+        const pageIds = fused.slice(offset, limit ? offset + limit : undefined);
+        if (!limit || pageIds.length < limit) {
+            const tail = bitmapPage(members, Math.max(0, offset - fused.length), limit ? limit - pageIds.length : members.size);
+            for (const id of tail) { pageIds.push(id); }
+        }
 
         const docs = options.idsOnly ? pageIds : pageIds.length > 0 ? await this.#documents.getMany(pageIds) : [];
         const result = options.idsOnly || options.parse === false ? docs : safeParseDocuments(docs);
         result.count = result.length;
-        result.totalCount = orderedIds.length;
+        result.totalCount = totalCount;
         result.error = null;
         result.lines = lineCounts;
         return result;
@@ -491,10 +485,10 @@ export default class QueryEngine {
      * rankings before hydrating anything).
      * `options.imageRelativeFloor` switches the image kNN leg to the
      * scope-adaptive cutoff (refinement chains — see #imageVectorSearch).
-     * @param {number[]} scopedIds  candidate ids ([] = unscoped)
+     * @param {RoaringBitmap32|null} scope  null means unrestricted
      * @returns {Promise<{pageIds:number[], totalCount:number, error:string|null}>}
      */
-    async #rankIds(scopedIds, match, options = {}) {
+    async #rankIds(scope, match, options = {}) {
         // Accept the classic string or a normalized { text, vectors } descriptor
         // (rank() normalizes; internal callers still pass plain strings).
         const desc = typeof match === 'string' ? { text: match, vectors: [] } : match;
@@ -529,7 +523,7 @@ export default class QueryEngine {
         // to an empty contribution (same philosophy as the hybrid text path:
         // one failed leg must not blank a search another leg answered).
         const legOperands = legs.length > 0
-            ? await Promise.all(legs.map((leg) => this.#vectorLegSearch(leg, scopedIds, depth)))
+            ? await Promise.all(legs.map((leg) => this.#vectorLegSearch(leg, scope, depth)))
             : [];
         const legErrors = legOperands.filter((o) => o.error).map((o) => o.error);
 
@@ -565,12 +559,12 @@ export default class QueryEngine {
             // matches pictures. No-op (and no model load) unless photos are embedded.
             let imgIds = [];
             try {
-                imgIds = await this.#imageVectorSearch(queryString, scopedIds, depth, { relativeFloor: !!options.imageRelativeFloor });
+                imgIds = await this.#imageVectorSearch(queryString, scope, depth, { relativeFloor: !!options.imageRelativeFloor });
             } catch (e) {
                 console.warn(`synapsd: rank image kNN failed, continuing without image results: ${e.message}`);
             }
             if (!queryVector && imgIds.length === 0 && legOperands.length === 0) {
-                ({ pageIds, totalCount, error } = await this.#getLanceIndex().ftsQuery(queryString, scopedIds, { limit, offset, match: options.match }));
+                ({ pageIds, totalCount, error } = await this.#getLanceIndex().ftsQuery(queryString, scope, { limit, offset, match: options.match }));
             } else if (mode === 'hybrid') {
                 // Fuse DOCUMENT-level FTS (every doc — tabs included) with dense
                 // kNN (embedded docs only) and image kNN via RRF. The VectorIndex's
@@ -578,9 +572,9 @@ export default class QueryEngine {
                 // so it can't see un-embedded docs (e.g. tabs); doc-level FTS can.
                 const [vec, fts] = await Promise.all([
                     queryVector
-                        ? this.#vectors.primary.vectorSearch(queryVector, scopedIds, { limit: depth, offset: 0, minDistance: options.minDistance, maxDistance: options.maxDistance })
+                        ? this.#vectors.primary.vectorSearch(queryVector, scope, { limit: depth, offset: 0, minDistance: options.minDistance, maxDistance: options.maxDistance })
                         : Promise.resolve({ pageIds: [], error: null }),
-                    this.#getLanceIndex().ftsQuery(queryString, scopedIds, { limit: depth, offset: 0, match: options.match }),
+                    this.#getLanceIndex().ftsQuery(queryString, scope, { limit: depth, offset: 0, match: options.match }),
                 ]);
                 // Weights: see semanticConfig.searchWeights — fts outranks the
                 // floor-less text kNN, while floored image kNN fuses at parity
@@ -607,7 +601,7 @@ export default class QueryEngine {
             } else {
                 // Pure vector mode: fuse text + image kNN (both dense, equal weight).
                 const vec = queryVector
-                    ? await this.#vectors.primary.vectorSearch(queryVector, scopedIds, { limit: depth, offset: 0, minDistance: options.minDistance, maxDistance: options.maxDistance })
+                    ? await this.#vectors.primary.vectorSearch(queryVector, scope, { limit: depth, offset: 0, minDistance: options.minDistance, maxDistance: options.maxDistance })
                     : { pageIds: [], error: null };
                 if (imgIds.length || legOperands.length) {
                     const wv = this.#vectors.config.searchWeights;
@@ -628,7 +622,7 @@ export default class QueryEngine {
             // fts mode + explicit vector legs: lexical ranks, legs still fuse —
             // the caller supplied them on purpose.
             const fts = (this.#getLanceIndex() && this.#getLanceIndex().isReady)
-                ? await this.#getLanceIndex().ftsQuery(queryString, scopedIds, { limit: depth, offset: 0, match: options.match })
+                ? await this.#getLanceIndex().ftsQuery(queryString, scope, { limit: depth, offset: 0, match: options.match })
                 : { pageIds: [], error: 'FTS not initialized' };
             const w = this.#vectors.config.searchWeights;
             const operands = [{ ids: fts.pageIds || [], weight: w.fts }];
@@ -638,7 +632,7 @@ export default class QueryEngine {
             pageIds = fused.slice(offset, pageEnd);
             error = null;
         } else {
-            ({ pageIds, totalCount, error } = await this.#getLanceIndex().ftsQuery(queryString, scopedIds, { limit, offset, match: options.match }));
+            ({ pageIds, totalCount, error } = await this.#getLanceIndex().ftsQuery(queryString, scope, { limit, offset, match: options.match }));
         }
 
         return { pageIds: pageIds || [], totalCount: totalCount ?? 0, error: error ?? null };
@@ -647,7 +641,7 @@ export default class QueryEngine {
     // One caller-supplied vector leg → a ranked-id RRF operand. Space offline or
     // scan failure degrades to an empty contribution carrying its error; a dim
     // mismatch is a caller bug and throws.
-    async #vectorLegSearch(leg, scopedIds, depth) {
+    async #vectorLegSearch(leg, scope, depth) {
         const vi = await this.#vectors.get(leg.space);
         if (!vi || !vi.isReady) {
             return { ids: [], weight: 0, error: `vector space '${leg.space}' not available` };
@@ -659,7 +653,7 @@ export default class QueryEngine {
         const weight = Number.isFinite(leg.weight) && leg.weight > 0 ? leg.weight : (w[leg.space] ?? 1);
         const maxDistance = Number.isFinite(leg.maxDistance) && leg.maxDistance > 0 ? leg.maxDistance : undefined;
         const minDistance = Number.isFinite(leg.minDistance) ? leg.minDistance : undefined;
-        const res = await vi.vectorSearch(leg.vector, scopedIds, { limit: depth, offset: 0, minDistance, maxDistance });
+        const res = await vi.vectorSearch(leg.vector, scope, { limit: depth, offset: 0, minDistance, maxDistance });
         return { ids: res.pageIds || [], weight, error: res.error || null };
     }
 
@@ -713,14 +707,7 @@ export default class QueryEngine {
      * @returns {Promise<RoaringBitmap32|null>}
      */
     async #foldQueryScope(texts, base, options = {}) {
-        const FOLD_LIMIT = 1_000_000;
-        // FOLD_LIMIT is right for FTS — "every lexical match" is a well-defined,
-        // finite set. It is meaningless for the image leg: a kNN ALWAYS returns
-        // its top-K, so asking for a million nearest photos folds the entire
-        // library into the scope and the refine AND stops constraining
-        // ("winter" then "window" returned summer windows). Bound the image side
-        // to the same depth a single-query search of this stage would have used,
-        // so refining narrows within what the user just saw.
+        // Lexical membership is exhaustive. Bound nearest neighbors separately.
         const imageDepth = Math.max(
             ((Number(options.limit) || 50) + (Number(options.offset) || 0)) * 5,
             100,
@@ -728,10 +715,8 @@ export default class QueryEngine {
         let scope = base; // RoaringBitmap32 | null (null = all docs)
         for (let i = 0; i < texts.length; i++) {
             if (scope && scope.isEmpty) { return scope; }
-            const scopeIds = scope ? scope.toArray() : [];
-            const matchedIds = await this.#queryMatchSet(texts[i], scopeIds, FOLD_LIMIT, { relativeImageFloor: i > 0, imageDepth, match: options.match });
-            const matched = new RoaringBitmap32(matchedIds);
-            scope = scope ? RoaringBitmap32.and(scope, matched) : matched;
+            const matched = await this.#queryMatchSet(texts[i], scope, { relativeImageFloor: i > 0, imageDepth, match: options.match });
+            scope = matched;
         }
         return scope;
     }
@@ -764,7 +749,7 @@ export default class QueryEngine {
      * already established relevance, so a global ceiling would empty them out.
      * @returns {Promise<number[]>} candidate docIds, best-first
      */
-    async #imageVectorSearch(queryString, scopedIds, depth, opts = {}) {
+    async #imageVectorSearch(queryString, scope, depth, opts = {}) {
         const cfg = this.#vectors.config.spaces?.image;
         const embedQuery = this.#vectors.config.embedQuery;
         if (!cfg || typeof embedQuery !== 'function') { return []; }
@@ -786,7 +771,7 @@ export default class QueryEngine {
         const relative = opts.relativeFloor || this.#vectors.config.imageFloorMode !== 'absolute';
 
         if (!relative) {
-            const res = await vi.vectorSearch(qv, scopedIds, { limit: depth, offset: 0, maxDistance: ceiling });
+            const res = await vi.vectorSearch(qv, scope, { limit: depth, offset: 0, maxDistance: ceiling });
             return res.pageIds || [];
         }
 
@@ -801,7 +786,7 @@ export default class QueryEngine {
 
         // Fetch unfloored: the window is measured from THIS query's best hit, so
         // the ceiling must not prune before the anchor is known.
-        const res = await vi.vectorSearch(qv, scopedIds, { limit: depth, offset: 0, minDistance: 0, maxDistance: 2, withDistances: true });
+        const res = await vi.vectorSearch(qv, scope, { limit: depth, offset: 0, minDistance: 0, maxDistance: 2, withDistances: true });
         const ids = res.pageIds || [];
         if (ids.length === 0) { return []; }
         const dist = res.distances || {};
@@ -826,21 +811,18 @@ export default class QueryEngine {
      * cutoff (see #imageVectorSearch) — used for refinement stages, where the
      * scope already established relevance and the absolute floor would empty out.
      * `opts.match` ('exact') skips the image side entirely, as does quoted text.
-     * `opts.imageDepth` bounds the kNN side separately: `limit` means "all
-     * matches" to FTS, but a kNN has no such notion and would happily return the
-     * whole library (see #foldQueryScope).
-     * @returns {Promise<number[]>}
+     * @returns {Promise<RoaringBitmap32>}
      */
-    async #queryMatchSet(queryString, scopeIds, limit, opts = {}) {
+    async #queryMatchSet(queryString, scope, opts) {
         // Verbatim text has no image side: a phrase is a lexical fact.
         const exact = isExactQuery(queryString, { match: opts.match });
         const [fts, img] = await Promise.all([
-            this.#getLanceIndex().ftsQuery(queryString, scopeIds, { limit, offset: 0, match: opts.match }).catch(() => ({ pageIds: [] })),
-            exact ? Promise.resolve([]) : this.#imageVectorSearch(queryString, scopeIds, opts.imageDepth ?? limit, { relativeFloor: !!opts.relativeImageFloor }).catch(() => []),
+            this.#getLanceIndex().ftsQuery(queryString, scope, { membersOnly: true, match: opts.match }).catch(() => ({ pageIds: [] })),
+            exact ? Promise.resolve([]) : this.#imageVectorSearch(queryString, scope, opts.imageDepth, { relativeFloor: !!opts.relativeImageFloor }).catch(() => []),
         ]);
-        const ids = new Set(fts.pageIds || []);
-        for (const id of img) { ids.add(id); }
-        return [...ids];
+        const ids = fts.members ?? new RoaringBitmap32();
+        ids.addMany(img);
+        return ids;
     }
 
     /**
@@ -850,7 +832,7 @@ export default class QueryEngine {
      * actually land and pick a sane `imageMaxDistance`. Best-first.
      * @returns {Promise<Array<{id:number, distance:number}>>}
      */
-    async #imageDistances(queryString, scopedIds, n = 25) {
+    async #imageDistances(queryString, scope, n = 25) {
         const cfg = this.#vectors.config.spaces?.image;
         const embedQuery = this.#vectors.config.embedQuery;
         if (!cfg || typeof embedQuery !== 'function') { return []; }
@@ -862,7 +844,7 @@ export default class QueryEngine {
         if (!qv) { return []; }
         // min 0 / max 2 forces cosine and keeps the full range (no filtering), so
         // every returned neighbour comes back with an interpretable distance.
-        const res = await vi.vectorSearch(qv, scopedIds, { limit: n, offset: 0, minDistance: 0, maxDistance: 2, withDistances: true });
+        const res = await vi.vectorSearch(qv, scope, { limit: n, offset: 0, minDistance: 0, maxDistance: 2, withDistances: true });
         const dist = res.distances || {};
         return (res.pageIds || []).map((id) => ({ id, distance: dist[id] }));
     }
