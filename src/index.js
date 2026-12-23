@@ -506,7 +506,7 @@ class SynapsD extends EventEmitter {
 
         await this.#semantic.initialize();
 
-        await this.#trees.initialize();
+        await this.#trees.initialize(this.#options.defaultTrees);
 
         // One-time heal (not a schema migration — rows are untouched): the
         // pre-write-through REST path (server ≤2.5.51) linked asserted edges

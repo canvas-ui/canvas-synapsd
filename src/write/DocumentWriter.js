@@ -390,13 +390,13 @@ export default class DocumentWriter {
         });
 
         if (emitEvent) {
-            const { tree: contextTree } = this.#trees.resolveSelection('context', contextSpec, '/');
-            this.#writes.emitTreeEvent(contextTree, EVENTS.TREE_DOCUMENT_INSERTED, createEvent(EVENTS.TREE_DOCUMENT_INSERTED, {
-                documentId: parsedDocument.id,
-                contextSpec,
-                directorySpec,
-                source: 'tree',
-            }));
+            for (const [type, selector] of [['context', contextSpec], ['directory', directorySpec]]) {
+                if (!selector) continue;
+                const { tree } = this.#trees.resolveSelection(type, selector, '/');
+                this.#writes.emitTreeEvent(tree, EVENTS.TREE_DOCUMENT_INSERTED, createEvent(EVENTS.TREE_DOCUMENT_INSERTED, {
+                    documentId: parsedDocument.id, contextSpec, directorySpec, source: 'tree',
+                }));
+            }
             this.#writes.emit(EVENTS.DOCUMENT_INSERTED, createEvent(EVENTS.DOCUMENT_INSERTED, {
                 id: parsedDocument.id,
                 document: parsedDocument,

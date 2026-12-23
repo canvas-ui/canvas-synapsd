@@ -108,8 +108,7 @@ class DirectoryTree extends EventEmitter {
     }
 
     async unlinkMany(oid) {
-        const ids = this.#collectNodeIds(this.root).filter((id) => id !== ROOT_NODE_ID);
-        if (ids.length === 0) { return; }
+        const ids = this.#collectNodeIds(this.root);
         await this.#collection.untickMany(ids, oid);
     }
 
@@ -130,10 +129,7 @@ class DirectoryTree extends EventEmitter {
     async findRecursive(path) {
         const node = this.#getNodeForPath(this.#normalizePath(path));
         if (!node) { return null; }
-        const nodeIds = this.#collectNodeIds(node).filter((id) => id !== ROOT_NODE_ID);
-        if (nodeIds.length === 0) {
-            return await this.find(path);
-        }
+        const nodeIds = this.#collectNodeIds(node);
         return await this.#collection.OR(nodeIds);
     }
 

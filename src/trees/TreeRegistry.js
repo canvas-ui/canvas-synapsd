@@ -30,9 +30,9 @@ export default class TreeRegistry {
         this.#onContextCollection = onContextCollection;
     }
 
-    async initialize() {
+    async initialize(defaultTrees) {
         await this.#loadTreeRegistry();
-        await this.#ensureDefaultTrees();
+        await this.#ensureDefaultTrees(defaultTrees);
     }
 
     metadata() { return this.#treeMetadata.values(); }
@@ -126,6 +126,7 @@ export default class TreeRegistry {
             if (next) {
                 this.#defaultTreeIds[meta.type] = next.id;
             }
+            if (meta.type === 'context') this.#onContextCollection(next ? this.contextCollection(next.id) : null);
         }
         this.#publish(EVENTS.TREE_DELETED, createEvent(EVENTS.TREE_DELETED, { treeId: meta.id, treeName: meta.name, treeType: meta.type }));
         return true;
@@ -276,12 +277,15 @@ export default class TreeRegistry {
         }
     }
 
-    async #ensureDefaultTrees() {
-        if ((await this.listTrees('context')).length === 0) {
-            await this.createTree('default', 'context', { isDefault: true });
-        }
-        if ((await this.listTrees('directory')).length === 0) {
-            await this.createTree('directory', 'directory', { isDefault: true });
+    // The host chooses which kinds to provision. Named trees are always loaded.
+    async #ensureDefaultTrees(defaultTrees = [
+        { name: 'default', type: 'context' },
+        { name: 'directory', type: 'directory' },
+    ]) {
+        for (const { name, type, settings } of defaultTrees) {
+            if (!(await this.listTrees(type)).length) {
+                await this.createTree(name, type, { isDefault: true, settings });
+            }
         }
 
         if (!this.#defaultTreeIds.context) {
