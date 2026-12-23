@@ -12,7 +12,6 @@ import {
     isThisQuarter,
     isThisYear,
 } from 'date-fns';
-import { zodToJsonSchema } from 'zod-to-json-schema';
 import { generateChecksum } from '../utils/crypto.js';
 import { ValidationError } from '../utils/errors.js';
 
@@ -133,7 +132,7 @@ const DEFAULT_DOCUMENT_DATA_ENCODING = 'utf8';
 const documentDataSchema = z.object({
     schema: z.string(),
     schemaVersion: z.string().optional(),
-    data: z.record(z.any()),
+    data: z.record(z.string(), z.any()),
 });
 
 // Location entry: a URL pointing to a copy of the data, with optional
@@ -148,7 +147,7 @@ const locationSchema = z.object({
     status: z.enum(['available', 'deleted', 'not-found']).optional(),
     statusChangedAt: z.string().datetime().optional(),
     nativeUrl: z.string().optional(),
-    metadata: z.record(z.any()).optional(),
+    metadata: z.record(z.string(), z.any()).optional(),
 });
 
 // Multiple entries per timeline name are supported (multi-position): the
@@ -215,7 +214,7 @@ const documentSchema = z.object({
     orphanedAt: z.string().datetime().nullable().optional(),
 
     // Document data/payload
-    data: z.record(z.any()),
+    data: z.record(z.string(), z.any()),
 
     // Optional, user-authored free-text note ("sofa from the cozmo bar in Košice").
     // Top-level (not under data) so it survives every per-schema migration/re-index
@@ -442,7 +441,7 @@ class Document {
         // Conversion walks the whole zod tree, so it is memoized per CLASS (not
         // per instance): schemas are immutable statics and this is served on a
         // public route.
-        const derived = zodToJsonSchema(this.dataSchema, { $refStrategy: 'none' });
+        const derived = z.toJSONSchema(this.dataSchema, { target: 'draft-7', io: 'input', unrepresentable: 'any' });
         jsonSchemaCache.set(this, derived);
         return derived;
     }
@@ -909,23 +908,20 @@ class Document {
      * a whole failure mode instead of guarding it.
      *
      * A SEPARATE helper rather than a fix to `extendDataSchema`: the base
-     * `Document.dataSchema` types `data` as `z.record(z.any())`, so making the
+     * `Document.dataSchema` types `data` as `z.record(z.string(), z.any())`, so making the
      * existing one merge would change behaviour for every schema already calling it.
      * That same record case is why a `z.record` parent contributes no named fields
      * here — there is nothing to inherit, so the subclass's shape stands alone.
      *
-     * ⚠️ Throws when the parent is a `ZodEffects` — i.e. it wrapped its schema in
-     * `.refine()`/`.superRefine()` (`Application` does). That refinement is a
-     * cross-field rule with no introspectable shape, and rebuilding the object
-     * around it would SILENTLY DROP it, leaving the subclass with weaker validation
-     * than its parent. Compose those by hand.
+     * Rebuilding a refined parent from its shape would drop cross-field checks.
+     * Compose those schemas explicitly.
      *
      * @param {z.ZodObject} parentSchema the inherited schema — pass `super.dataSchema`
      * @param {object|z.ZodRawShape} extraShape fields to add to `data`
      * @returns {z.ZodObject}
      */
     static mergeDataSchema(parentSchema, extraShape = {}) {
-        if (!(parentSchema instanceof z.ZodObject)) {
+        if (!(parentSchema instanceof z.ZodObject) || parentSchema.def.checks?.length) {
             throw new Error(
                 'mergeDataSchema: the parent schema is not a plain object schema (most likely it is ' +
                 'wrapped in .refine()/.superRefine(), or `super.dataSchema` was not passed). ' +

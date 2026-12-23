@@ -68,9 +68,7 @@ describe('mergeDataSchema', () => {
     });
 
     test('refuses a parent wrapped in .refine() instead of silently dropping the rule', () => {
-        // Application's dataSchema is a ZodEffects (cross-field refinement). It has
-        // no introspectable shape, so rebuilding the object around it would leave the
-        // subclass with WEAKER validation than its parent — fail loudly instead.
+        // An extension must preserve the cross-field refinement on Application.
         class Flatpak extends Application {
             static get dataSchema() {
                 return Document.mergeDataSchema(super.dataSchema, { ref: z.string() });

@@ -1,6 +1,6 @@
 {
   "name": "@augmentd-labs/canvas-synapsd",
-  "version": "3.31.0",
+  "version": "3.31.1",
   "description": "SynapsD: context-tree document store on LMDB and roaring bitmaps, with timelines, spatial and vector indexes",
   "type": "module",
   "main": "src/index.js",
@@ -44,13 +44,10 @@
     "debug": "^4.4.3",
     "eventemitter2": "^6.4.9",
     "lmdb": "3.5.7",
-    "mkdirp": "^3.0.1",
     "nodes2ts": "^4.0.2",
     "roaring": "^2.7.0",
     "ulid": "^3.0.2",
-    "uuid": "^11.1.1",
-    "zod": "^3.25.76",
-    "zod-to-json-schema": "^3.25.2"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
@@ -77,5 +74,13 @@
     "roaring": true,
     "lmdb": true,
     "msgpackr-extract": true
+  },
+  "overrides": {
+    "glob@>=9 <14.0.6": "^14.0.6",
+    "minimatch@>=7 <11.0.8": "^11.0.8",
+    "tar": "^8.0.2",
+    "@huggingface/transformers": {
+      "sharp": "^0.35.6"
+    }
   }
 }

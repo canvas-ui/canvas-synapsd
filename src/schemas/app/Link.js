@@ -20,7 +20,7 @@ const linkPayloadSchema = Document.extendDataSchema(
         // Free-form grouping, e.g. 'games', 'productivity'. Optional.
         category: z.string().optional(),
         tags: z.array(z.string()).optional(),
-        properties: z.record(z.any()).optional(),
+        properties: z.record(z.string(), z.any()).optional(),
         lastAccessedAt: z.string().datetime().optional(),
     }).passthrough(),
 );

@@ -21,7 +21,7 @@ const identifierSchema = z.object({
     label: z.string().optional(),
     primary: z.boolean().optional(),
     verifiedAt: z.string().datetime().optional(),
-    metadata: z.record(z.any()).optional(),
+    metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
 
 const channelSchema = z.object({
@@ -30,7 +30,7 @@ const channelSchema = z.object({
     label: z.string().optional(),
     platform: z.string().optional(),
     primary: z.boolean().optional(),
-    metadata: z.record(z.any()).optional(),
+    metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
 
 const linkSchema = z.object({
@@ -39,13 +39,13 @@ const linkSchema = z.object({
     schema: z.string().optional(),
     contextPath: z.string().optional(),
     subject: z.string().optional(),
-    metadata: z.record(z.any()).optional(),
+    metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
 
 const organizationSchema = z.object({
     name: z.string(),
     role: z.string().optional(),
-    metadata: z.record(z.any()).optional(),
+    metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
 
 const identityPayloadSchema = Document.extendDataSchema(
@@ -66,7 +66,7 @@ const identityPayloadSchema = Document.extendDataSchema(
         organizations: z.array(organizationSchema).optional(),
         links: z.array(linkSchema).optional(),
         tags: z.array(z.string()).optional(),
-        properties: z.record(z.any()).optional(),
+        properties: z.record(z.string(), z.any()).optional(),
         lastInteractionAt: z.string().datetime().optional(),
     }).passthrough(),
 );

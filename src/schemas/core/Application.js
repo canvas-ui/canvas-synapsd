@@ -79,7 +79,7 @@ const applicationPayloadSchema = Document.extendDataSchema(
         //   snap      : { name, channel? }
         //   portable  : { url?, repoPath?, path?, sha256? }
         //   system / local : optional
-        source: z.record(z.any()).optional(),
+        source: z.record(z.string(), z.any()).optional(),
 
         // CAPABILITY: where this app *can* run, as <os>/<arch> pairs matching the
         // device axis vocabulary — 'linux/x86_64', 'mac/aarch64'. Distinct from

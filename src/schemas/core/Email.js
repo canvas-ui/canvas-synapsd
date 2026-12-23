@@ -95,7 +95,7 @@ const documentDataSchema = z.object({
         })).optional(),
 
         // Headers
-        headers: z.record(z.string()).optional(),
+        headers: z.record(z.string(), z.string()).optional(),
 
         // Categories/Labels
         categories: z.array(z.string()).optional(),
