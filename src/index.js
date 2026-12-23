@@ -1368,7 +1368,15 @@ class SynapsD extends EventEmitter {
     }
 
     async unlinkContextLayers(id, treeNameOrId, layerIds, options = {}) {
-        return this.#writes.withWriteLock(() => this.#membershipWriter.unlinkContextLayers(id, treeNameOrId, layerIds, options));
+        return this.#writes.withWriteLock(async () => {
+            // Check under the write lock so a concurrent link keeps its root.
+            if (options.releaseRoot) {
+                const held = await this.listDocumentContextLayers(id, treeNameOrId);
+                const removing = new Set(layerIds);
+                options = { ...options, releaseRoot: held.every(layer => removing.has(layer)) };
+            }
+            return this.#membershipWriter.unlinkContextLayers(id, treeNameOrId, layerIds, options);
+        });
     }
 
     /**

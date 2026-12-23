@@ -295,13 +295,13 @@ export default class MembershipWriter {
 
     /**
      * Untick context layers on a document by layer id: the inverse of
-     * `linkContextLayers`. The root layer is never removed, and layers that no
-     * longer exist in the tree are skipped. Events report the deepest paths
+     * `linkContextLayers`. The root stays unless explicitly released with the last
+     * membership. Layers that no longer exist in the tree are skipped. Events report the deepest paths
      * the given layers covered.
      *
      * @returns {Array<string>} ids of the layers that were unticked
      */
-    async unlinkContextLayers(docId, treeNameOrId, layerIds, { emitEvent = true } = {}) {
+    async unlinkContextLayers(docId, treeNameOrId, layerIds, { emitEvent = true, releaseRoot = false } = {}) {
         const numericId = typeof docId === 'string' ? parseInt(docId, 10) : docId;
         if (!Number.isInteger(numericId)) { throw new Error('Document identifier must be a numeric ID'); }
         const { tree, collection } = this.#trees.resolveSelection('context', { tree: treeNameOrId }, '/');
@@ -314,6 +314,7 @@ export default class MembershipWriter {
             const layer = tree.getLayerById(layerId) ?? tree.getLayerById(String(layerId).toUpperCase());
             if (layer && layer.id !== tree.rootLayer?.id && !unticked.includes(layer.id)) { unticked.push(layer.id); }
         }
+        if (releaseRoot) unticked.push(tree.rootLayer.id);
         if (unticked.length === 0) { return unticked; }
 
         const keys = unticked.map((id) => collection.makeKey(id));

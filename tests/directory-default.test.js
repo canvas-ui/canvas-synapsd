@@ -37,6 +37,14 @@ test('a directory-first host provisions only folders and preserves optional tree
         expect(db.getDefaultDirectoryTree().id).toBe(folder.id);
         expect(db.getTree('archive').type).toBe('directory');
         expect(await db.getTree('topics').memberIds('/Family')).toEqual([id]);
+        const topics = db.getTree('topics');
+        await db.link(id, { context: { tree: 'topics', path: '/Private' } });
+        await db.unlinkContextLayers(id, topics.id, topics.resolveLayerIds('/Family'), { releaseRoot: true });
+        expect(await topics.memberIds('/')).toContain(id);
+        expect(await topics.memberIds('/Private')).toContain(id);
+        await db.unlinkContextLayers(id, topics.id, topics.resolveLayerIds('/Private'), { releaseRoot: true });
+        expect(await topics.memberIds('/')).not.toContain(id);
+        expect(await db.getDefaultDirectoryTree().memberIds('/School/Photos')).toEqual([id]);
         await db.deleteTree('topics');
         expect(db.getDefaultContextTree()).toBeNull();
         await db.shutdown();
