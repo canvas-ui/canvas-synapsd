@@ -63,6 +63,7 @@
   "scripts": {
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
+    "test:restore-previous": "bash scripts/test-restore-previous.sh",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js"
   },
   "author": "Jozef Melich <me@idnc.sk>",
